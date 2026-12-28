@@ -1,0 +1,4 @@
+# Convenience dependencies file for Streamlit Community Cloud deployment
+-e .
+streamlit>=1.36
+PyYAML>=6.0

@@ -1,0 +1,67 @@
+# Example YAML configuration for surveyaudit
+# Run with:
+#   surveyaudit run path/to/your_survey.csv --config examples/sample_config.yaml --out audit_out/
+
+id_col: interview_id
+age_col: age
+weight_col: sampling_weight
+strata_col: district
+psu_col: psu_id
+enumerator_col: enumerator_id
+duration_col: duration_minutes
+outcome_col: monthly_expenditure
+
+# Benford candidate columns (each column is automatically gated by suitability checks!)
+benford_cols:
+  - monthly_expenditure
+  - fabricated_expense
+  - age
+  - likert_trust_1
+  - fixed_stipend
+
+# Likert / matrix question battery for straightlining detection
+battery_cols:
+  - likert_trust_1
+  - likert_trust_2
+  - likert_trust_3
+  - likert_trust_4
+
+# Numeric columns screened with skew-aware Tukey 1.5*IQR + Modified Z-scores
+numeric_audit_cols:
+  - monthly_expenditure
+  - household_size
+
+# Statistical guardrails
+whipple_age_range: [23, 62]
+myers_start_age: 10
+myers_decades: 7
+min_age_sample: 100
+min_enumerator_n: 15
+min_duration_minutes: 10.0
+fdr_alpha: 0.05
+benford_min_n: 100
+benford_min_log10_span: 2.0
+random_state: 42
+
+# Safe declarative logic rules (never uses Python eval/exec)
+rules:
+  - name: valid_age_range
+    column: age
+    op: between
+    value: [0, 115]
+    description: Respondent age must be between 0 and 115 years.
+
+  - name: infant_not_employed
+    column: employed
+    op: eq
+    value: 0
+    when_col: age
+    when_op: lt
+    when_value: 5
+    description: Children under 5 cannot be marked as employed.
+
+  - name: child_younger_than_parent
+    column: age
+    op: lt
+    compare_col: parent_age
+    description: Respondent age must be less than recorded parent_age.
