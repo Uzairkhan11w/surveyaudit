@@ -26,13 +26,13 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff (Python 3.10 target)
-        run: ruff check src tests app.py examples
+        run: ruff check src tests examples validation scripts
 
       - name: Run pytest suite
         run: pytest -v
 
       - name: Smoke test CLI demo
-        run: surveyaudit demo --out /tmp/surveyaudit_demo --rows 500 --seed 42
+        run: surveyaudit demo --out /tmp/surveyaudit_demo --rows 1000 --seed 42
 
       - name: Build distribution artifacts
         run: python -m build

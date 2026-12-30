@@ -82,19 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = load_config_yaml(args.config)
         else:
             hints = suggest_columns(df)
-            cfg = SurveyConfig(
-                id_col=hints["id_col"],
-                age_col=hints["age_col"],
-                weight_col=hints["weight_col"],
-                strata_col=hints["strata_col"],
-                psu_col=hints["psu_col"],
-                enumerator_col=hints["enumerator_col"],
-                duration_col=hints["duration_col"],
-                outcome_col=hints["outcome_col"],
-                benford_cols=hints["benford_cols"],
-                battery_cols=hints["battery_cols"],
-                numeric_audit_cols=hints["numeric_audit_cols"],
-            )
+            cfg = SurveyConfig(**hints)
             print("No --config provided; auto-detected column hints:", hints)
 
         report = SurveyAuditor(df, cfg, dataset_name=args.name or csv_path.name).run()

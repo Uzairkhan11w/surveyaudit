@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Methods and accuracy: surveyaudit</title>
+<meta name="description" content="The ten checks surveyaudit runs, the statistics behind them, how often they are wrong, and what they cannot tell you.">
+<meta name="theme-color" content="#2f50f5">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/fonts.css">
+<link rel="stylesheet" href="/assets/report.css">
+<link rel="stylesheet" href="/assets/site.css">
+<script src="/assets/report.js" defer></script>
+<script src="/assets/methods.js" defer></script>
+</head>
+<body>
+<div class="head">
+  <header class="top">
+    <a class="word" href="/"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="#ff8a70" d="M16 1l8 4-8 4-8-4z"/><path fill="#ff5230" d="M8 5l8 4v15l-8-4z"/><path fill="#d83a1b" d="M24 5l-8 4v15l8-4z"/><path fill="#fff" d="M8 16l8 4-8 4-8-4zM24 16l8 4-8 4-8-4z"/><path fill="#cfd9ff" d="M0 20l8 4v6l-8-4zM16 20l8 4v6l-8-4z"/><path fill="#9fb3ff" d="M16 20l-8 4v6l8-4zM32 20l-8 4v6l8-4z"/></svg>surveyaudit</a>
+    <nav aria-label="Main"><a href="/">Tool</a><a href="/plfs-2024-report">Example</a><a href="https://github.com/Uzairkhan11w/surveyaudit">GitHub</a></nav>
+  </header>
+  <div><h1>Ten checks, and how often they are wrong</h1><p>Every check names the rows to look at. None of them is proof of cheating: a flag is a reason to look again.</p><a class="btn" href="/">Open the tool</a></div>
+</div>
+<main class="methods">
+<section>
+  <h2>What it checks</h2>
+  <dl class="ledger">
+    <div><dt>Rounded ages</dt><dd>People giving 30, 35 or 40 in place of their real age</dd><dd>Whipple’s and Myers’ indices, with intervals that respect clustering</dd></div>
+    <div><dt>Copied interviews</dt><dd>Repeated IDs, clones, and copies with an answer or two changed</dd><dd>Matches weighted by how rare each answer is (Fellegi–Sunter)</dd></div>
+    <div><dt>Unusual interviewer</dt><dd>One interviewer whose work differs from colleagues in the same villages</dd><dd>Cochran–Mantel–Haenszel and van Elteren tests, false discovery rate controlled</dd></div>
+    <div><dt>Rushed interviews</dt><dd>Interviews too short to be real, zero or negative times</dd><dd>Robust z-scores on the log scale</dd></div>
+    <div><dt>Missing answers</dt><dd>Codes such as -99 hiding as numbers, and refusals that follow a pattern</dd><dd>Cross-validated logistic regression on who skipped</dd></div>
+    <div><dt>People who count too much</dt><dd>A few people counting for far too much</dd><dd>Kish design effect, effective sample size, cluster correlation</dd></div>
+    <div><dt>Impossible answers</dt><dd>A child older than a parent, an employed toddler</dd><dd>Your own rules, written without code</dd></div>
+    <div><dt>Same answer every time</dt><dd>People who stopped reading a block of rating questions</dd><dd>Share of identical answers, with a Wilson interval</dd></div>
+    <div><dt>Amounts that look made up</dt><dd>Money amounts that look made up</dd><dd>Benford’s Law, only where it can hold, judged against chance</dd></div>
+    <div><dt>Numbers far from the rest</dt><dd>Slipped decimals and extra zeros</dd><dd>Median-based z-scores, on the log scale for skewed amounts</dd></div>
+  </dl>
+</section>
+<section>
+  <h2>How often it is wrong</h2>
+  <p class="lead" id="accuracy-text">The checks were run on simulated surveys where the truth is known: honest ones, to count false alarms, and ones with a single planted problem, to count misses.</p>
+  <div class="pair sa">
+    <div class="sa-chart"><h3>False alarms by survey size</h3><p>Share of honest surveys where at least one of the ten checks raised a flag</p><div id="alarms"></div></div>
+    <div><h3>Planted problems caught</h3><p>One problem hidden in 1,000 interviews</p><table class="catch"><tbody id="catch"></tbody></table></div>
+  </div>
+</section>
+<section>
+  <h2>What it cannot tell you</h2>
+  <ul class="limits">
+    <li><b>Whether someone cheated.</b> An unusual interviewer may simply have had an unusual village. Only a call-back can tell.</li>
+    <li><b>Which flagged rows are innocent.</b> Some will be. When 5% of people gave one answer throughout, 4 in 10 of the rows it listed were people who honestly agreed with every question.</li>
+    <li><b>How it does on your survey.</b> The accuracy figures come from invented data. Real surveys are messier.</li>
+    <li><b>Whether refusals bias your result.</b> It can show that skipping follows a pattern, not what the missing answers were.</li>
+    <li><b>Everything the established tools do.</b> For survey pipelines see the World Bank’s <a href="https://dimewiki.worldbank.org/Iehfc">iehfc</a> (R) and IPA’s <a href="https://github.com/PovertyAction/high-frequency-checks">ipacheck</a> (Stata); for demography, <a href="https://github.com/timriffe/DemoTools">DemoTools</a> (R). surveyaudit adds weights, digit tests and near-copies, and needs nothing installed.</li>
+  </ul>
+</section>
+<section>
+  <h2>Your file stays with you</h2>
+  <p class="lead">Python itself is downloaded into the page and reads your file there. The page is blocked from connecting to anything except this site and jsDelivr, the public library that Python, the 3D view and the fonts come from.</p>
+</section>
+<section>
+  <h2>The same checks in Python</h2>
+  <pre class="code">pip install git+https://github.com/Uzairkhan11w/surveyaudit
+
+from surveyaudit import SurveyAuditor, SurveyConfig
+
+cfg = SurveyConfig(id_col="hh_id", age_col="age", enumerator_col="interviewer")
+report = SurveyAuditor(df, cfg).run()
+report.to_html("report.html")
+report.flagged_records()</pre>
+  <p class="lead">The formulas and their sources are in the <a href="https://github.com/Uzairkhan11w/surveyaudit/blob/main/docs/methodology.md">methodology notes</a>.</p>
+</section>
+</main>
+</body>
+</html>

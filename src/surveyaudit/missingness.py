@@ -13,33 +13,40 @@ Leakage guard:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, cross_val_score
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from scipy.stats import mannwhitneyu
 
 from surveyaudit.config import DEFAULT_SENTINELS
 from surveyaudit.results import CheckResult
+from surveyaudit.stats_utils import count_of
+
+# scikit-learn is imported where it is used: it is slow to load, above all in a browser.
+if TYPE_CHECKING:
+    from sklearn.pipeline import Pipeline
+
+
+def _numeric_code_hits(values: pd.Series, codes: set[float]) -> pd.Series:
+    """Mark numeric codes; a positive code must sit well above every ordinary value."""
+    hits = values.isin(codes)
+    positive = {c for c in codes if c > 0}
+    if positive and hits.any():
+        ordinary = values[~values.isin(codes) & np.isfinite(values.astype(float))]
+        top = float(ordinary.max()) if len(ordinary) else 0.0
+        plausible = {c for c in positive if c <= 2.0 * top}
+        if plausible:
+            hits &= ~values.isin(plausible)
+    return hits
 
 
 def sentinel_mask(series: pd.Series, sentinels: tuple[Any, ...] = DEFAULT_SENTINELS) -> pd.Series:
     """Return a boolean mask marking coded missing-value sentinels (excluding NaN)."""
     numeric_sentinels = {
-        float(s)
-        for s in sentinels
-        if isinstance(s, (int, float)) and not isinstance(s, bool)
+        float(s) for s in sentinels if isinstance(s, (int, float)) and not isinstance(s, bool)
     }
-    text_sentinels = {
-        str(s).strip().lower()
-        for s in sentinels
-        if isinstance(s, str)
-    }
+    text_sentinels = {str(s).strip().lower() for s in sentinels if isinstance(s, str)}
 
     mask = pd.Series(False, index=series.index)
     non_null = series.notna()
@@ -61,10 +68,10 @@ def sentinel_mask(series: pd.Series, sentinels: tuple[Any, ...] = DEFAULT_SENTIN
 
         if numeric_sentinels:
             coerced = pd.to_numeric(series, errors="coerce")
-            num_hit = non_null & coerced.notna() & coerced.isin(numeric_sentinels)
+            num_hit = non_null & coerced.notna() & _numeric_code_hits(coerced, numeric_sentinels)
             mask = mask | num_hit
     elif pd.api.types.is_numeric_dtype(series) and numeric_sentinels:
-        num_hit = non_null & series.isin(numeric_sentinels)
+        num_hit = non_null & _numeric_code_hits(series, numeric_sentinels)
         mask = mask | num_hit
 
     return mask
@@ -101,6 +108,12 @@ def _build_mar_pipeline(
     random_state: int,
 ) -> Pipeline:
     """Construct a leak-free preprocessing + logistic regression pipeline."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
     transformers: list[tuple[str, Any, list[str]]] = []
     if num_cols:
         num_pipe = Pipeline(
@@ -136,6 +149,9 @@ def _mar_predictability_check(
     random_state: int = 42,
 ) -> dict[str, Any] | None:
     """Test whether missingness in `target_col` is predictable from other columns (CV AUC)."""
+    if len(df) > 20_000:  # plenty to estimate an AUC, and keeps national files fast
+        df = df.sample(20_000, random_state=random_state)
+        total_missing_df = total_missing_df.loc[df.index]
     y = total_missing_df[target_col].astype(int).to_numpy()
     n_miss = int(y.sum())
     n_obs = int(len(y) - n_miss)
@@ -154,6 +170,10 @@ def _mar_predictability_check(
 
     for col in candidate_cols:
         s = X_raw[col]
+        if not pd.api.types.is_numeric_dtype(s):  # one "unknown" should not hide an age column
+            as_num = pd.to_numeric(s, errors="coerce")
+            if as_num.notna().sum() >= 0.9 * max(1, s.notna().sum()):
+                X_raw[col] = s = as_num
         if s.notna().sum() < 10 or s.nunique(dropna=True) < 2:
             continue
         if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
@@ -169,28 +189,42 @@ def _mar_predictability_check(
     if n_splits < 2:
         return None
 
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+
     pipe = _build_mar_pipeline(num_cols, cat_cols, random_state=random_state)
     cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    aucs = cross_val_score(pipe, X_raw[num_cols + cat_cols], y, cv=cv, scoring="roc_auc")
+    X_model = X_raw[num_cols + cat_cols]
+    scores = cross_val_predict(pipe, X_model, y, cv=cv, method="decision_function")
+    # Rank inside each held-out fold, then average: the same AUC you get by scoring folds apart.
+    aucs = []
+    for _, test in cv.split(X_model, y):
+        pos, neg = scores[test][y[test] == 1], scores[test][y[test] == 0]
+        aucs.append(mannwhitneyu(pos, neg).statistic / (len(pos) * len(neg)))
     mean_auc = float(np.mean(aucs))
+    p_value = float(mannwhitneyu(scores[y == 1], scores[y == 0], alternative="greater").pvalue)
+    systematic = bool(mean_auc >= 0.65 and p_value < 0.01)
 
     # Fit once strictly for descriptive top-predictor interpretation (not used for AUC!)
     top_predictors: list[str] = []
-    if mean_auc >= 0.65:
-        pipe.fit(X_raw[num_cols + cat_cols], y)
-        feature_names = pipe.named_steps["pre"].get_feature_names_out()
-        coefs = np.abs(pipe.named_steps["clf"].coef_[0])
-        top_idx = np.argsort(coefs)[::-1][:3]
-        top_predictors = [
-            str(feature_names[i]).replace("num__", "").replace("cat__", "") for i in top_idx
-        ]
+    if systematic:
+        pipe.fit(X_model, y)
+        # Rank whole questions, not single categories, by how much each one moves the score.
+        parts = pipe.named_steps["pre"].transform(X_model) * pipe.named_steps["clf"].coef_[0]
+        owners = list(num_cols)
+        if cat_cols:
+            encoder = pipe.named_steps["pre"].named_transformers_["cat"].named_steps["onehot"]
+            for col, cats in zip(cat_cols, encoder.categories_):
+                owners += [col] * len(cats)
+        spread = {c: parts[:, [o == c for o in owners]].sum(axis=1).std() for c in set(owners)}
+        top_predictors = sorted(spread, key=spread.get, reverse=True)[:3]
 
     return {
         "column": target_col,
         "missing_pct": round(100.0 * miss_rate, 1),
         "cv_auc": round(mean_auc, 3),
         "cv_auc_sd": round(float(np.std(aucs, ddof=0)), 3),
-        "evidence_against_mcar": bool(mean_auc >= 0.65),
+        "p_value": round(p_value, 5),
+        "evidence_against_mcar": systematic,
         "top_predictors": ", ".join(top_predictors) if top_predictors else "-",
     }
 
@@ -261,6 +295,13 @@ def audit_missingness(
     n_non_mcar = sum(1 for r in mar_rows if r["evidence_against_mcar"])
     max_col_miss = col_rows[0]["missing_pct"] if col_rows else 0.0
 
+    # -99 inside a numeric column silently drags every mean, so one is already too many.
+    # A written "Refused" is ordinary fieldwork unless it piles up in one question.
+    with_codes = [c for c in df.columns if sent_df[c].any()]
+    numeric_like = [c for c in with_codes if pd.to_numeric(df[c], errors="coerce").notna().any()]
+    hidden_codes = int(sent_df[numeric_like].to_numpy().sum()) if numeric_like else 0
+    refusal_heavy = bool((sent_df.mean() >= 0.05).any())
+
     notes: list[str] = [
         "MAR check uses leak-free 5-fold Stratified CV (imputers/encoders fit inside each fold). "
         "It detects evidence against MCAR, but cannot rule out MNAR "
@@ -268,22 +309,22 @@ def audit_missingness(
     ]
     if total_sentinel_cells > 0:
         notes.append(
-            f"Detected {total_sentinel_cells} coded sentinel cells (e.g., -99, 999, 'DK', "
-            "'Refused') hidden inside non-null entries."
+            f"{total_sentinel_cells} cells hold a missing-value code rather than an answer; "
+            f"{hidden_codes} of them are numbers such as -99 that would distort averages."
         )
     if n_non_mcar > 0:
         flagged_cols = ", ".join(r["column"] for r in mar_rows if r["evidence_against_mcar"])
         notes.append(
-            f"Systematic missingness signal (CV AUC >= 0.65) in: {flagged_cols}."
+            f"Systematic missingness signal (CV AUC >= 0.65, p < 0.01) in: {flagged_cols}."
         )
 
-    sentinel_warn_thresh = max(3, int(0.003 * n_rows))
     if overall_miss_pct >= 20.0 or len(flagged_indices) / n_rows >= 0.10:
         status = "FAIL"
     elif (
         overall_miss_pct >= 5.0
         or max_col_miss >= 25.0
-        or total_sentinel_cells >= sentinel_warn_thresh
+        or hidden_codes > 0
+        or refusal_heavy
         or n_non_mcar > 0
         or len(flagged_indices) > 0
     ):
@@ -297,13 +338,20 @@ def audit_missingness(
     )
     score = round(score, 2)
 
-    summary = (
-        f"Overall missingness is {overall_miss_pct:.1f}% "
-        f"({total_sentinel_cells} coded sentinel cells, "
-        f"{len(flagged_indices)} partial-dropout rows "
-        f">= {int(row_dropout_threshold * 100)}% empty, "
-        f"{n_non_mcar} column(s) with systematic MAR signal)."
-    )
+    parts = [f"{overall_miss_pct:.1f}% of cells are missing."]
+    if hidden_codes:
+        parts.append(f"{count_of(hidden_codes, 'cell holds', 'cells hold')} a code such as -99.")
+    if n_non_mcar:
+        parts.append(
+            f"Skipping follows a pattern in {count_of(n_non_mcar, 'question')}: "
+            "other answers predict who skipped."
+        )
+    if flagged_indices:
+        parts.append(
+            f"{count_of(len(flagged_indices), 'row is', 'rows are')} at least "
+            f"{int(row_dropout_threshold * 100)}% empty."
+        )
+    summary = " ".join(parts)
 
     tables: dict[str, list[dict[str, Any]]] = {"missing_by_column": col_rows}
     if mar_rows:
@@ -318,6 +366,7 @@ def audit_missingness(
         metrics={
             "overall_missing_pct": round(overall_miss_pct, 2),
             "total_sentinel_cells": total_sentinel_cells,
+            "hidden_numeric_codes": hidden_codes,
             "max_column_missing_pct": max_col_miss,
             "n_dropout_rows": len(flagged_indices),
             "n_mar_columns_tested": len(mar_rows),

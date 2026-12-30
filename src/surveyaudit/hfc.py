@@ -11,6 +11,7 @@ Includes:
 from __future__ import annotations
 
 import operator
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,7 @@ from pandas.util import hash_pandas_object
 from surveyaudit.config import DEFAULT_SENTINELS, LogicRule, SurveyConfig
 from surveyaudit.missingness import sentinel_mask
 from surveyaudit.results import CheckResult
-from surveyaudit.stats_utils import robust_modified_z
+from surveyaudit.stats_utils import count_of, robust_modified_z
 
 
 def _canonicalize_for_fingerprint(df: pd.DataFrame) -> pd.DataFrame:
@@ -56,10 +57,158 @@ def duplicate_fingerprint_mask(df: pd.DataFrame, exclude_cols: set[str]) -> pd.S
     return dup
 
 
+def _agreeing_pairs(codes: np.ndarray) -> float:
+    counts = np.unique(codes, return_counts=True)[1].astype(float)
+    return float(np.sum(counts * (counts - 1.0))) / 2.0
+
+
+def _information_overlap(columns: list[np.ndarray], max_rows: int = 5_000) -> float:
+    """Share of the columns' information that is not a repeat of another column (0 to 1).
+
+    Matching on age and then on parent's age is not two independent coincidences. Going
+    from the most to the least informative column, each one is credited only with what it
+    adds to the earlier column that predicts it best. Information is Renyi entropy of
+    order 2: -log2 of the chance that two people agree.
+    """
+    if len(columns) < 2:
+        return 1.0
+    if len(columns[0]) > max_rows:
+        pick = np.random.default_rng(0).choice(len(columns[0]), max_rows, replace=False)
+        columns = [c[pick] for c in columns]
+    n_pairs = len(columns[0]) * (len(columns[0]) - 1) / 2.0
+    ranked = sorted(((_agreeing_pairs(c), i) for i, c in enumerate(columns)))
+    alone = added = 0.0
+    for k, (agree, i) in enumerate(ranked):
+        share = (agree + 1.0) / (n_pairs + 1.0)
+        worst = share
+        width = int(columns[i].max()) + 2
+        for other_agree, j in ranked[:k][-40:]:
+            both = _agreeing_pairs(columns[j].astype(np.int64) * width + columns[i])
+            expected = other_agree * share
+            # Discount only on evidence: clearly more joint agreement than independence gives.
+            if both > expected + 3.0 * np.sqrt(expected) + 3.0:
+                worst = max(worst, both / other_agree)
+        alone -= np.log2(share)
+        added -= np.log2(worst)
+    return added / alone if alone > 0.0 else 1.0
+
+
+def exact_copy_mask(df: pd.DataFrame, exclude_cols: set[str]) -> tuple[pd.Series, pd.Series]:
+    """Mark rows identical to another row, unless answers that common would match by chance.
+
+    In a short questionnaire many honest people answer identically. A match counts only when
+    (number of pairs) * P(two people give exactly these answers) < 0.01, the same rule the
+    near-copy search uses. Returns (copies, all matching rows).
+    """
+    dup = duplicate_fingerprint_mask(df, exclude_cols)
+    if not dup.any():
+        return dup, dup
+    canon = _canonicalize_for_fingerprint(df[[c for c in df.columns if c not in exclude_cols]])
+    n, at = len(df), np.flatnonzero(dup.to_numpy())
+    coded, bits = [], np.zeros(len(at))
+    for c in canon.columns:
+        codes, values = pd.factorize(canon[c], use_na_sentinel=False)
+        if len(values) < 2:
+            continue
+        coded.append(codes)
+        bits -= np.log2(np.bincount(codes)[codes[at]] / n)
+    bits = bits * _information_overlap(coded)
+    unlikely = np.log2(n * (n - 1) / 2.0) - bits < np.log2(0.01)
+    out = np.zeros(n, dtype=bool)
+    out[at[unlikely]] = True
+    return pd.Series(out, index=df.index), dup
+
+
+def near_duplicate_pairs(
+    df: pd.DataFrame,
+    exclude_cols: set[str],
+    min_share: float = 0.85,
+    block_col: str | None = None,
+    household_col: str | None = None,
+    sentinels: tuple[Any, ...] = DEFAULT_SENTINELS,
+    max_rows: int = 4000,
+    min_columns: int = 10,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Find interviews that agree on almost every answer but not all of them.
+
+    Someone who fabricates by copying usually edits an answer or two, which defeats
+    exact matching. Kuriakose & Robbins (2016) flag pairs agreeing on 85% of answers;
+    Simmons et al. (Pew, 2016) showed that rule also flags honest surveys where most
+    people answer alike. So agreement is weighed as in record linkage (Fellegi & Sunter,
+    1969): matching on a rare answer is strong evidence, matching on a common one is not.
+
+        information of a match on question c = -log2(sum_k p_ck^2), less what other
+        questions already imply
+        a pair is reported when share >= min_share AND
+        (number of pairs compared) * 2^(-information) < 0.01
+
+    Returns (pairs, reason_skipped).
+    """
+    if len(df) > max_rows and not (block_col and block_col in df.columns):
+        return [], f"files over {max_rows:,} rows are compared within interviewer; none was given"
+    cols = [c for c in df.columns if c not in exclude_cols]
+    coded, info, kept = [], [], []
+    for c in cols:
+        s = _canonicalize_for_fingerprint(df[[c]])[c].mask(sentinel_mask(df[c], sentinels))
+        codes, uniques = pd.factorize(s)
+        if len(uniques) < 2:
+            continue
+        freq = np.bincount(codes[codes >= 0]).astype(float)
+        coded.append(codes.astype(np.int32))
+        info.append(-np.log2(np.sum((freq / freq.sum()) ** 2)))
+        kept.append(c)
+    if len(kept) < min_columns:
+        return [], f"needs at least {min_columns} answer columns that vary (found {len(kept)})"
+    mat = np.column_stack(coded)
+    bits = np.array(info) * _information_overlap([c + 1 for c in coded])
+
+    n = len(df)
+    if n <= max_rows:
+        blocks = [np.arange(n)]
+    else:
+        groups = pd.Series(np.arange(n)).groupby(df[block_col].to_numpy())
+        blocks = [g.to_numpy() for _, g in groups if 2 <= len(g) <= max_rows]
+
+    n_compared = max(1.0, sum(len(b) * (len(b) - 1) / 2 for b in blocks))
+    hh = df[household_col].to_numpy() if household_col and household_col in df.columns else None
+    pairs: list[dict[str, Any]] = []
+    for block in blocks:
+        m = mat[block]
+        for start in range(0, len(block), 200):
+            left = m[start : start + 200, None, :]
+            both = (left >= 0) & (m[None, :, :] >= 0)
+            same = both & (left == m[None, :, :])
+            n_both, n_same = both.sum(axis=2), same.sum(axis=2)
+            hit = (n_same >= min_share * n_both) & (n_same < n_both) & (n_both >= min_columns)
+            for i, j in zip(*np.nonzero(hit)):
+                a, b = block[start + i], block[j]
+                if a >= b or (hh is not None and hh[a] == hh[b]):
+                    continue
+                strength = float(same[i, j] @ bits)
+                if n_compared * 2.0**-strength >= 0.01:
+                    continue
+                differs = [kept[k] for k in np.nonzero(both[i, j] & ~same[i, j])[0]]
+                pairs.append(
+                    {
+                        "row_a": df.index[a],
+                        "row_b": df.index[b],
+                        "answers_compared": int(n_both[i, j]),
+                        "match_pct": round(100.0 * n_same[i, j] / n_both[i, j], 1),
+                        "differs_on": ", ".join(differs),
+                    }
+                )
+    return pairs, None
+
+
 def audit_duplicates(
     df: pd.DataFrame,
     id_col: str | None = None,
     exclude_from_fingerprint: set[str] | None = None,
+    household_col: str | None = None,
+    geography_cols: set[str] | None = None,
+    enumerator_col: str | None = None,
+    near_duplicate_share: float = 0.85,
+    sentinels: tuple[Any, ...] = DEFAULT_SENTINELS,
 ) -> CheckResult:
     """Detect exact duplicate IDs and cloned/copied response fingerprints."""
     if len(df) == 0:
@@ -80,11 +229,39 @@ def audit_duplicates(
     excl = set(exclude_from_fingerprint or set())
     if id_col:
         excl.add(id_col)
-    dup_fp_mask = duplicate_fingerprint_mask(df, exclude_cols=excl)
+    has_hh = bool(household_col and household_col in df.columns)
+    if has_hh:
+        excl.add(household_col)
+    dup_fp_mask, matches = exact_copy_mask(df, exclude_cols=excl)
+    n_same_household = 0
+    if has_hh and matches.any():
+        # Twins and similar siblings share every household answer; only a match that
+        # reaches a different household is suspicious.
+        canon = _canonicalize_for_fingerprint(
+            df.loc[matches, [c for c in df.columns if c not in excl]]
+        )
+        key = hash_pandas_object(canon, index=False)
+        spans = df.loc[matches, household_col].groupby(key.to_numpy()).transform("nunique") > 1
+        n_same_household = int((~spans).sum())
+        matches = matches & spans.reindex(df.index, fill_value=False)
+        dup_fp_mask = dup_fp_mask & matches
+    n_by_chance = int((matches & ~dup_fp_mask).sum())
+
+    near, near_skipped = near_duplicate_pairs(
+        df,
+        exclude_cols=excl | set(geography_cols or set()),
+        min_share=near_duplicate_share,
+        block_col=enumerator_col,
+        household_col=household_col,
+        sentinels=sentinels,
+    )
+    near_idx = {p["row_a"] for p in near} | {p["row_b"] for p in near}
+    near_mask = pd.Series(df.index.isin(near_idx), index=df.index)
 
     # Cloned rows have DIFFERENT IDs (or no ID col) yet identical substantive answers
     cloned_mask = dup_fp_mask & ~dup_id_mask
-    combined_mask = dup_id_mask | dup_fp_mask
+    combined_mask = dup_id_mask | dup_fp_mask | near_mask
+    n_near = int((near_mask & ~dup_fp_mask).sum())
 
     n_rows = len(df)
     n_dup_id = int(dup_id_mask.sum())
@@ -98,17 +275,45 @@ def audit_duplicates(
         "under a newly invented ID. On person-level rosters, identical answers can also "
         "represent siblings/twins within the same household — verify before removing."
     ]
-    if n_dup_id == 0 and n_dup_fp == 0:
+    if near_skipped:
+        notes.append(f"Near-copy comparison was skipped: {near_skipped}.")
+    elif near:
+        notes.append(
+            "Near-copies agree on almost every answer, including rare ones that chance would not "
+            "repeat. Check the two paper or audio records before drawing any conclusion."
+        )
+    if n_by_chance:
+        notes.append(
+            f"{n_by_chance:,} rows match another row, but on answers so common that chance "
+            "explains it, so they are not counted."
+        )
+    if n_same_household:
+        notes.append(
+            f"{n_same_household} matching rows were inside a single household "
+            "(twins or similar siblings) and are not counted."
+        )
+    if not combined_mask.any():
         status = "PASS"
-    elif dup_rate >= 0.05 or n_cloned >= 10:
+    elif dup_rate >= 0.05 or (n_cloned + n_near >= 10 and dup_rate >= 0.01):
         status = "FAIL"
     else:
         status = "WARNING"
 
     score = round(max(0.0, 100.0 - dup_rate * 500.0), 2)
+    found = [
+        f"{count_of(n_dup_id, 'row')} with a repeated ID" if n_dup_id else "",
+        f"{count_of(n_cloned, 'exact copy', 'exact copies')} under different IDs"
+        if n_cloned
+        else "",
+        f"{count_of(n_near, 'near-copy', 'near-copies')} with an answer or two changed"
+        if n_near
+        else "",
+    ]
+    found = [f for f in found if f]
     summary = (
-        f"Found {n_dup_id} duplicate-ID row(s) and {n_dup_fp} identical-response fingerprint "
-        f"row(s) ({n_cloned} suspected clones under distinct IDs)."
+        f"Found {', '.join(found[:-1])}{' and ' if len(found) > 1 else ''}{found[-1]}."
+        if found
+        else "No repeated IDs, copies or near-copies."
     )
 
     return CheckResult(
@@ -122,8 +327,12 @@ def audit_duplicates(
             "duplicate_id_rows": n_dup_id,
             "duplicate_fingerprint_rows": n_dup_fp,
             "suspected_clone_rows": n_cloned,
+            "near_copy_rows": n_near,
+            "same_household_matches_ignored": n_same_household,
+            "chance_matches_ignored": n_by_chance,
             "duplicate_rate_pct": round(100.0 * dup_rate, 2),
         },
+        tables={"near_copy_pairs": near[:200]} if near else {},
         flagged_indices=list(df.index[combined_mask]),
         notes=notes,
     )
@@ -155,7 +364,7 @@ def audit_duration(
             category="High-Frequency Checks",
             status="SKIPPED",
             score=None,
-            summary="No duration column or start/end timestamp pair was configured.",
+            summary="No interview length was given.",
         )
 
     valid_mask = dur.notna() & np.isfinite(dur.to_numpy(dtype=float, na_value=np.nan))
@@ -179,7 +388,7 @@ def audit_duration(
             category="High-Frequency Checks",
             status="FAIL",
             score=0.0,
-            summary="All observed interview durations are zero or negative.",
+            summary="Every interview length is zero or negative.",
             metrics={"n_negative_or_zero": int(neg_zero_mask.sum())},
             flagged_indices=list(df.index[neg_zero_mask]),
         )
@@ -191,7 +400,8 @@ def audit_duration(
             "minutes)."
         )
 
-    mz, mad = robust_modified_z(dur.loc[pos_mask].to_numpy(dtype=float))
+    # Interview lengths are right-skewed, so the robust z-score works on the log scale.
+    mz, mad = robust_modified_z(np.log(pos_vals))
     q1, q3 = float(np.percentile(pos_vals, 25)), float(np.percentile(pos_vals, 75))
     iqr = q3 - q1
 
@@ -233,17 +443,30 @@ def audit_duration(
 
     if n_neg > 0 or n_speed / n_valid >= 0.05:
         status = "FAIL"
-    elif flagged_mask.sum() > 0:
+    elif flag_rate >= 0.01:  # a stray long interview in a thousand is normal fieldwork
         status = "WARNING"
     else:
         status = "PASS"
 
-    score = round(max(0.0, 100.0 - (n_neg / n_valid) * 400.0 - (n_speed / n_valid) * 300.0
-                      - (n_long / n_valid) * 80.0), 2)
-    summary = (
-        f"Median duration is {med:.1f} ({source_desc}); flagged {n_neg} zero/negative, "
-        f"{n_speed} speeder, and {n_long} unusually long interview(s)."
+    score = round(
+        max(
+            0.0,
+            100.0
+            - (n_neg / n_valid) * 400.0
+            - (n_speed / n_valid) * 300.0
+            - (n_long / n_valid) * 80.0,
+        ),
+        2,
     )
+    odd = [
+        f"{n_speed:,} far shorter" if n_speed else "",
+        f"{n_neg:,} zero or negative" if n_neg else "",
+        f"{n_long:,} unusually long" if n_long else "",
+    ]
+    summary = f"A typical interview took {med:.1f} minutes. " + (
+        f"Flagged: {', '.join(o for o in odd if o)}." if any(odd) else "None stands out."
+    )
+    notes.append(f"Times taken from {source_desc}.")
 
     return CheckResult(
         name="interview_duration",
@@ -256,7 +479,7 @@ def audit_duration(
             "median_duration": round(med, 2),
             "q1_duration": round(q1, 2),
             "q3_duration": round(q3, 2),
-            "mad_duration": round(mad, 2),
+            "mad_duration": round(float(np.median(np.abs(pos_vals - med))), 2),
             "n_negative_or_zero": n_neg,
             "n_speeders": n_speed,
             "n_long_outliers": n_long,
@@ -276,9 +499,11 @@ def straightlining_mask(
         return pd.Series(False, index=df.index)
 
     sub = df[present]
-    n_answered = sub.notna().sum(axis=1)
-    n_unique = sub.nunique(axis=1, dropna=True)
-    return (n_answered >= min_answered) & (n_unique == 1)
+    answered = sub.notna().to_numpy()
+    answers = sub.astype(object).where(sub.notna(), None).to_numpy(dtype=object)
+    first = answers[np.arange(len(sub)), answered.argmax(axis=1)]
+    same = ((answers == first[:, None]) | ~answered).all(axis=1)
+    return pd.Series((answered.sum(axis=1) >= min_answered) & same, index=df.index)
 
 
 def audit_straightlining(
@@ -295,8 +520,8 @@ def audit_straightlining(
             status="SKIPPED",
             score=None,
             summary=(
-                f"Need at least {min_answered} valid battery columns to detect straightlining "
-                f"(found {len(present)})."
+                f"This needs at least {min_answered} rating questions that share a scale; "
+                f"{len(present)} chosen."
             ),
         )
 
@@ -309,24 +534,29 @@ def audit_straightlining(
             category="High-Frequency Checks",
             status="SKIPPED",
             score=None,
-            summary="No rows answered enough battery items for straightlining analysis.",
+            summary="Nobody answered enough rating questions to judge.",
         )
 
     mask = straightlining_mask(df, present, min_answered=min_answered)
     n_flag = int(mask.sum())
     rate = float(n_flag / n_eligible)
 
-    if rate >= 0.15:
+    # Flag on the lower end of a 95% (Wilson) interval, so a small survey needs a bigger share.
+    z = 1.645
+    centre = rate + z * z / (2 * n_eligible)
+    margin = z * np.sqrt(rate * (1 - rate) / n_eligible + z * z / (4 * n_eligible**2))
+    at_least = float((centre - margin) / (1 + z * z / n_eligible))
+    if at_least >= 0.15:
         status = "FAIL"
-    elif rate >= 0.05:
+    elif at_least >= 0.05:
         status = "WARNING"
     else:
         status = "PASS"
 
     score = round(max(0.0, 100.0 - rate * 300.0), 2)
     summary = (
-        f"{n_flag} of {n_eligible} eligible rows ({100.0 * rate:.1f}%) gave identical answers "
-        f"across all answered items in the {len(present)}-item battery."
+        f"{n_flag:,} of {n_eligible:,} people gave the same answer to all {len(present)} "
+        "rating questions."
     )
 
     return CheckResult(
@@ -424,7 +654,7 @@ def audit_logic_rules(df: pd.DataFrame, rules: list[LogicRule]) -> CheckResult:
             category="High-Frequency Checks",
             status="SKIPPED",
             score=None,
-            summary="No logical consistency or range rules were configured.",
+            summary="No rules were given.",
         )
 
     rule_rows: list[dict[str, Any]] = []
@@ -465,9 +695,7 @@ def audit_logic_rules(df: pd.DataFrame, rules: list[LogicRule]) -> CheckResult:
         else:
             active = pd.Series(True, index=df.index)
 
-        passed, applicable = _eval_predicate(
-            df, rule.column, rule.op, rule.value, rule.compare_col
-        )
+        passed, applicable = _eval_predicate(df, rule.column, rule.op, rule.value, rule.compare_col)
         checked_mask = active & applicable
         viol_mask = checked_mask & ~passed
 
@@ -499,7 +727,7 @@ def audit_logic_rules(df: pd.DataFrame, rules: list[LogicRule]) -> CheckResult:
             category="High-Frequency Checks",
             status="SKIPPED",
             score=None,
-            summary="All configured logic rules referenced missing columns.",
+            summary="The rules name columns that are not in this file.",
             tables={"logic_rule_summary": rule_rows},
         )
 
@@ -514,10 +742,14 @@ def audit_logic_rules(df: pd.DataFrame, rules: list[LogicRule]) -> CheckResult:
     score = round(max(0.0, 100.0 - overall_rate * 800.0), 2)
     unique_flagged = list(dict.fromkeys(flagged_set))
     n_failed_rules = sum(1 for r in rule_rows if r["status"] == "FAIL")
-    summary = (
-        f"{n_failed_rules} of {len(rules) - skipped_rules} active rule(s) had violations "
-        f"({total_violations} total rule violations across {len(unique_flagged)} unique rows)."
-    )
+    n_active = len(rules) - skipped_rules
+    if total_violations:
+        summary = (
+            f"{count_of(len(unique_flagged), 'row breaks', 'rows break')} at least one of "
+            f"{count_of(n_active, 'rule')}."
+        )
+    else:
+        summary = f"Every row obeys {'the rule' if n_active == 1 else f'all {n_active} rules'}."
 
     return CheckResult(
         name="logic_rules",
@@ -533,9 +765,7 @@ def audit_logic_rules(df: pd.DataFrame, rules: list[LogicRule]) -> CheckResult:
         },
         tables={"logic_rule_summary": rule_rows},
         flagged_indices=unique_flagged,
-        notes=[
-            "Rules run via explicit safe operators — Python eval()/exec() is never used."
-        ],
+        notes=["Rules run via explicit safe operators — Python eval()/exec() is never used."],
     )
 
 
@@ -557,7 +787,7 @@ def audit_numeric_outliers(
             category="High-Frequency Checks",
             status="SKIPPED",
             score=None,
-            summary="No numeric audit columns were configured for outlier screening.",
+            summary="No numbers were chosen.",
         )
 
     rows: list[dict[str, Any]] = []
@@ -631,7 +861,7 @@ def audit_numeric_outliers(
             category="High-Frequency Checks",
             status="SKIPPED",
             score=None,
-            summary="No numeric columns had >= 10 finite observations for outlier screening.",
+            summary="No chosen column has 10 or more numbers.",
         )
 
     mean_rate = float(np.mean(outlier_rates))
@@ -643,8 +873,8 @@ def audit_numeric_outliers(
 
     score = round(max(40.0, 100.0 - mean_rate * 400.0), 2)
     summary = (
-        f"Screened {len(rows)} numeric column(s): mean robust outlier rate is "
-        f"{100.0 * mean_rate:.1f}% ({len(unique_flagged)} unique row(s) flagged for review)."
+        f"{count_of(len(unique_flagged), 'row holds', 'rows hold')} a value far outside the rest "
+        f"in {count_of(len(rows), 'column')} checked."
     )
 
     return CheckResult(
@@ -664,8 +894,8 @@ def audit_numeric_outliers(
     )
 
 
-def audit_hfc(df: pd.DataFrame, config: SurveyConfig) -> list[CheckResult]:
-    """Run the full High-Frequency Check suite from a SurveyConfig."""
+def hfc_checks(df: pd.DataFrame, config: SurveyConfig) -> dict[str, Callable[[], CheckResult]]:
+    """Return the high-frequency checks by name, ready to run."""
     excl = {
         c
         for c in (
@@ -678,20 +908,34 @@ def audit_hfc(df: pd.DataFrame, config: SurveyConfig) -> list[CheckResult]:
         )
         if c is not None
     }
-    return [
-        audit_duplicates(df, id_col=config.id_col, exclude_from_fingerprint=excl),
-        audit_duration(
+    return {
+        "duplicates": lambda: audit_duplicates(
+            df,
+            id_col=config.id_col,
+            exclude_from_fingerprint=excl,
+            household_col=config.household_col,
+            geography_cols={c for c in (config.strata_col, config.psu_col) if c},
+            enumerator_col=config.enumerator_col,
+            near_duplicate_share=config.near_duplicate_share,
+            sentinels=config.sentinels,
+        ),
+        "interview_duration": lambda: audit_duration(
             df,
             duration_col=config.duration_col,
             start_time_col=config.start_time_col,
             end_time_col=config.end_time_col,
             min_duration_minutes=config.min_duration_minutes,
         ),
-        audit_straightlining(df, battery_cols=config.battery_cols),
-        audit_logic_rules(df, rules=config.rules),
-        audit_numeric_outliers(
+        "straightlining": lambda: audit_straightlining(df, battery_cols=config.battery_cols),
+        "logic_rules": lambda: audit_logic_rules(df, rules=config.rules),
+        "numeric_outliers": lambda: audit_numeric_outliers(
             df,
             numeric_cols=config.numeric_audit_cols,
             sentinels=config.sentinels,
         ),
-    ]
+    }
+
+
+def audit_hfc(df: pd.DataFrame, config: SurveyConfig) -> list[CheckResult]:
+    """Run the full High-Frequency Check suite from a SurveyConfig."""
+    return [check() for check in hfc_checks(df, config).values()]

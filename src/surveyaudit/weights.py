@@ -18,6 +18,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from surveyaudit.config import DEFAULT_SENTINELS
+from surveyaudit.missingness import sentinel_mask
 from surveyaudit.results import CheckResult
 
 
@@ -74,6 +76,7 @@ def gini_coefficient(values: np.ndarray) -> float:
 def cluster_icc(
     values: np.ndarray | pd.Series,
     clusters: np.ndarray | pd.Series,
+    units: np.ndarray | pd.Series | None = None,
 ) -> dict[str, Any]:
     """Estimate one-way ANOVA intraclass correlation ICC(1) for clustered survey data.
 
@@ -81,10 +84,24 @@ def cluster_icc(
         m_0 = (N - sum(m_j^2) / N) / (k - 1)
         ICC = (MS_between - MS_within) / (MS_between + (m_0 - 1) * MS_within)
 
+    `units` (household IDs) matters on person-level files. A household answer such as
+    monthly spending is repeated on every member's row; counting each copy as a new
+    observation makes clusters look far more alike than they are. When the value is
+    constant inside every unit, one row per unit is kept.
+
     Returns both raw ICC and clipped [0, 1] ICC used for cluster design effect:
         DEFF_cluster ≈ 1 + (m_0 - 1) * ICC_clipped
     """
-    tmp = pd.DataFrame({"y": pd.to_numeric(values, errors="coerce"), "g": clusters}).dropna()
+    tmp = pd.DataFrame({"y": pd.to_numeric(values, errors="coerce"), "g": clusters})
+    collapsed = False
+    if units is not None:
+        tmp["u"] = np.asarray(units)
+        tmp = tmp.dropna()
+        if len(tmp) and tmp.groupby("u", observed=True)["y"].nunique().max() == 1:
+            n_before = len(tmp)
+            tmp = tmp.drop_duplicates("u")
+            collapsed = len(tmp) < n_before
+    tmp = tmp.dropna()
     if len(tmp) < 4:
         return {"status": "SKIPPED", "reason": "Fewer than 4 valid (value, cluster) pairs."}
 
@@ -125,6 +142,7 @@ def cluster_icc(
         "status": "OK",
         "n_clusters": k,
         "n_obs": int(n_total),
+        "one_row_per_household": collapsed,
         "m0_effective_cluster_size": round(m0, 2),
         "icc_raw": round(icc_raw, 4),
         "icc_clipped": round(icc_clipped, 4),
@@ -151,7 +169,7 @@ def _weight_score(deff: float, invalid_share: float) -> float:
     elif deff <= 2.0:
         base = 100.0 - (deff - 1.0) * 25.0  # 1.0->100, 2.0->75
     elif deff <= 4.0:
-        base = 75.0 - (deff - 2.0) * 25.0   # 2.0->75, 4.0->25
+        base = 75.0 - (deff - 2.0) * 25.0  # 2.0->75, 4.0->25
     else:
         base = max(0.0, 25.0 - (deff - 4.0) * 10.0)
     penalty = min(60.0, invalid_share * 400.0)
@@ -164,6 +182,8 @@ def audit_weights(
     strata_col: str | None = None,
     psu_col: str | None = None,
     outcome_col: str | None = None,
+    household_col: str | None = None,
+    sentinels: tuple[Any, ...] = DEFAULT_SENTINELS,
 ) -> CheckResult:
     """Run sampling-weight health diagnostics on a survey DataFrame."""
     if weight_col not in df.columns:
@@ -226,7 +246,8 @@ def audit_weights(
     invalid_share = n_invalid / n_total if n_total > 0 else 0.0
     notes: list[str] = [
         "Kish's DEFF_w = 1 + CV^2(w) captures variance inflation from unequal weights only — "
-        "not full clustering/stratification design effects unless PSU and outcome are supplied."
+        "not full clustering/stratification design effects unless PSU and outcome are supplied. "
+        "Surveys that oversample small states on purpose also have a high DEFF_w."
     ]
     if n_invalid > 0:
         notes.append(
@@ -263,9 +284,7 @@ def audit_weights(
                     "max_to_median": round(float(np.max(sw) / s_med), 2) if s_med > 0 else None,
                 }
             )
-        tables["stratum_weights"] = sorted(
-            stratum_rows, key=lambda r: r["deff_w"], reverse=True
-        )
+        tables["stratum_weights"] = sorted(stratum_rows, key=lambda r: r["deff_w"], reverse=True)
         if worst_stratum_deff >= 3.5 and deff < 3.5:
             notes.append(
                 f"Global DEFF_w looks moderate ({deff:.2f}), but a stratum reaches "
@@ -275,8 +294,23 @@ def audit_weights(
     # Optional cluster ICC & cluster DEFF
     icc_info: dict[str, Any] | None = None
     if psu_col and outcome_col and psu_col in df.columns and outcome_col in df.columns:
-        icc_info = cluster_icc(df[outcome_col], df[psu_col])
+        outcome = df[outcome_col].mask(sentinel_mask(df[outcome_col], sentinels))
+        units = df[household_col] if household_col and household_col in df.columns else None
+        icc_info = cluster_icc(outcome, df[psu_col], units=units)
         if icc_info.get("status") == "OK":
+            if icc_info["one_row_per_household"]:
+                notes.append(
+                    f"'{outcome_col}' is a household answer repeated on each member's row, so the "
+                    f"ICC uses one row per household ({icc_info['n_obs']:,} households)."
+                )
+            elif units is None:
+                pair = pd.DataFrame({"g": df[psu_col], "y": outcome}).dropna()
+                if len(pair) and pair.duplicated(keep=False).mean() > 0.5:
+                    notes.append(
+                        f"Most '{outcome_col}' values repeat inside the same cluster. If this is a "
+                        "person-level file with household answers, set household_col; otherwise "
+                        "the ICC is overstated."
+                    )
             notes.append(
                 f"Cluster ICC for '{outcome_col}' across {icc_info['n_clusters']} PSUs is "
                 f"{icc_info['icc_clipped']:.3f} (approx. cluster DEFF = "
@@ -294,8 +328,13 @@ def audit_weights(
     score = _weight_score(deff, invalid_share)
     eff_pct = 100.0 * n_eff / n_valid
     summary = (
-        f"Kish DEFF_w = {deff:.2f} (effective sample size {n_eff:.0f} out of {n_valid}, "
-        f"{eff_pct:.1f}% efficiency); weight Gini = {gini:.3f}."
+        f"Unequal weights leave {n_valid:,} interviews with the precision of {n_eff:,.0f} "
+        "equally weighted ones."
+    )
+    notes.insert(
+        0,
+        f"Kish DEFF_w = {deff:.2f}, efficiency {eff_pct:.1f}%, Gini coefficient of the "
+        f"weights {gini:.3f}.",
     )
 
     metrics: dict[str, Any] = {

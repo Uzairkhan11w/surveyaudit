@@ -17,3 +17,4 @@ PRIVATE_*
 *_NOTES.md
 *-CV.pdf
 .DS_Store
+.wrangler/

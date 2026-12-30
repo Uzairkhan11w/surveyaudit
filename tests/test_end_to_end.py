@@ -35,20 +35,31 @@ def test_planted_defect_benchmark_catches_every_issue() -> None:
 
     # 3. Benford catches fabricated column AND skips age/likert/fixed_stipend!
     bf_res = report.get_result("benford_digit_test")
-    assert bf_res is not None and bf_res.status == "FAIL"
+    assert bf_res is not None and bf_res.status == "WARNING"
     bf_map = {r["column"]: r for r in bf_res.tables["benford_columns"]}
     for bad_col in gt["benford_unsuitable_cols"]:
         assert bf_map[bad_col]["status"] == "SKIPPED_UNSUITABLE"
     for fab_col in gt["benford_nonconforming_cols"]:
-        assert bf_map[fab_col]["status"] == "FAIL"
-    assert bf_map["monthly_expenditure"]["status"] == "PASS"
+        assert bf_map[fab_col]["status"] == "WARNING"
+    assert bf_map["asset_value"]["status"] == "PASS"
 
-    # 4. Duplicates + duration + straightlining (exact recall of rows 60..84) + logic rules caught
+    # 4. Every row-level defect is found row by row
     assert report.get_result("duplicates").status in ("WARNING", "FAIL")
     assert report.get_result("interview_duration").status == "FAIL"
-    sl_res = report.get_result("straightlining")
-    assert sl_res is not None
-    assert set(range(60, 85)).issubset(set(sl_res.flagged_indices))
+    found_by = {
+        "bad_age": "age_heaping",
+        "bad_weight": "survey_weights",
+        "copy": "duplicates",
+        "duplicate_id": "duplicates",
+        "impossible_answer": "logic_rules",
+        "near_copy": "duplicates",
+        "negative_duration": "interview_duration",
+        "straightline": "straightlining",
+    }
+    for defect, check in found_by.items():
+        planted = set(gt["rows"][defect])
+        assert planted, defect
+        assert planted <= set(report.get_result(check).flagged_indices), defect
     assert report.get_result("logic_rules").status in ("WARNING", "FAIL")
 
     # 5. MAR missingness detected

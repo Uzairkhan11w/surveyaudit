@@ -25,7 +25,7 @@ from surveyaudit.results import CheckResult
 from surveyaudit.stats_utils import benjamini_hochberg, robust_modified_z
 from surveyaudit.weights import audit_weights, cluster_icc, gini_coefficient, kish_deff
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AuditReport",

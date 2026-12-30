@@ -1,0 +1,104 @@
+[
+ {
+  "statistic": "whipple",
+  "surveyaudit": 99.13258983890955,
+  "R": 99.1325898389,
+  "agrees": true
+ },
+ {
+  "statistic": "myers",
+  "surveyaudit": 2.885032537960954,
+  "R": 2.88503253796,
+  "agrees": true
+ },
+ {
+  "statistic": "whipple_se_clustered",
+  "surveyaudit": 7.71061146112001,
+  "R": 7.72736868872,
+  "agrees": true
+ },
+ {
+  "statistic": "kish_deff",
+  "surveyaudit": 1.1234523596311796,
+  "R": 1.12345235963,
+  "agrees": true
+ },
+ {
+  "statistic": "icc",
+  "surveyaudit": 0.1489,
+  "R": 0.148941815352,
+  "agrees": true
+ },
+ {
+  "statistic": "benford_chi2",
+  "surveyaudit": 12.076,
+  "R": 12.076246804,
+  "agrees": true
+ },
+ {
+  "statistic": "rate_chisq_p",
+  "surveyaudit": 0.04075292705759854,
+  "R": 0.0407529270576,
+  "agrees": true
+ },
+ {
+  "statistic": "rate_fisher_p",
+  "surveyaudit": 0.4720402931862676,
+  "R": 0.472040293186,
+  "agrees": true
+ },
+ {
+  "statistic": "rate_cmh_p",
+  "surveyaudit": 0.09840457939674015,
+  "R": 0.0984045793967,
+  "agrees": true
+ },
+ {
+  "statistic": "wilcoxon_p",
+  "surveyaudit": 0.5079918264359995,
+  "R": 0.507991826436,
+  "agrees": true
+ },
+ {
+  "statistic": "van_elteren_p",
+  "surveyaudit": 0.24750707495727342,
+  "R": 0.247507074957,
+  "agrees": true
+ },
+ {
+  "statistic": "bh_q1",
+  "surveyaudit": 0.006,
+  "R": 0.006,
+  "agrees": true
+ },
+ {
+  "statistic": "bh_q2",
+  "surveyaudit": 0.036000000000000004,
+  "R": 0.036,
+  "agrees": true
+ },
+ {
+  "statistic": "bh_q3",
+  "surveyaudit": 0.06,
+  "R": 0.06,
+  "agrees": true
+ },
+ {
+  "statistic": "bh_q4",
+  "surveyaudit": 0.06,
+  "R": 0.06,
+  "agrees": true
+ },
+ {
+  "statistic": "bh_q5",
+  "surveyaudit": 0.24,
+  "R": 0.24,
+  "agrees": true
+ },
+ {
+  "statistic": "bh_q6",
+  "surveyaudit": 0.7,
+  "R": 0.7,
+  "agrees": true
+ }
+]

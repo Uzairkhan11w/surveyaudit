@@ -53,14 +53,12 @@ def test_suitability_blocks_age_likert_fixed_stipend_and_small_n() -> None:
         suit = benford_suitability(df[col], col_name=col)
         assert not suit["suitable"], f"Expected {col} to be rejected by Benford guardrails."
 
-    res = audit_benford(
-        df, ["age", "likert_trust", "fixed_stipend", "tiny_income", "narrow_price"]
-    )
+    res = audit_benford(df, ["age", "likert_trust", "fixed_stipend", "tiny_income", "narrow_price"])
     assert res.status == "SKIPPED_UNSUITABLE"
     assert res.score is None
 
 
-def test_benford_passes_natural_lognormal_and_fails_uniform_fabricated() -> None:
+def test_benford_passes_natural_amounts_and_warns_about_fabricated_ones() -> None:
     rng = np.random.default_rng(99)
     # Natural wide-range expenditure (spans ~5+ orders of magnitude -> closely follows Benford)
     natural_exp = np.round(np.exp(rng.uniform(np.log(10), np.log(100000), size=2000)), 2)
@@ -80,7 +78,9 @@ def test_benford_passes_natural_lognormal_and_fails_uniform_fabricated() -> None
     assert fab_res["nigrini_rating"] == "Non-Conformity"
 
     combined = audit_benford(df, ["household_expenditure", "fabricated_cost"])
-    assert combined.status == "FAIL"
+    # First digits alone are a lead, never proof, so the check cannot fail a survey by itself.
+    assert combined.status == "WARNING"
+    assert combined.flagged_indices == []
     assert combined.metrics["n_tested"] == 2
     assert combined.metrics["n_nonconforming"] == 1
     assert any("chi-square over-rejects" in n for n in combined.notes)

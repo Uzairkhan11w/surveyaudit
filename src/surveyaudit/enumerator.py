@@ -6,9 +6,11 @@ Ethical & statistical guardrails:
        workload table but excluded from hypothesis tests.
     3. Benjamini–Hochberg FDR controls false discoveries when scanning many
        enumerators across multiple metrics simultaneously.
-    4. When `strata_col` is supplied, every flagged anomaly is re-checked ONLY
-       within the strata where that enumerator worked, distinguishing genuine
-       district/area differences from interviewer-specific anomalies.
+    4. Like is compared with like. Each interviewer is judged against colleagues who
+       worked in the same villages (PSUs) where those overlap, otherwise in the same
+       districts, using stratified tests (Cochran-Mantel-Haenszel, van Elteren). This
+       is the idea behind Mahalanobis's interpenetrating samples: when two interviewers
+       cover the same area, a gap between them is about the interviewers.
 """
 
 from __future__ import annotations
@@ -17,68 +19,41 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import chi2_contingency, fisher_exact, mannwhitneyu
 
 from surveyaudit.config import DEFAULT_SENTINELS
 from surveyaudit.hfc import duplicate_fingerprint_mask, straightlining_mask
-from surveyaudit.missingness import build_missing_matrix, dk_refusal_mask
+from surveyaudit.missingness import build_missing_matrix, dk_refusal_mask, sentinel_mask
 from surveyaudit.results import CheckResult
-from surveyaudit.stats_utils import benjamini_hochberg
+from surveyaudit.stats_utils import benjamini_hochberg, compare_rates, compare_values
 from surveyaudit.weights import cluster_icc
 
-
-def _binary_rate_pvalue(
-    in_flag: int,
-    in_total: int,
-    out_flag: int,
-    out_total: int,
-) -> float:
-    """Compare two binary rates using Fisher exact (sparse cells) or chi-square."""
-    table = np.array(
-        [
-            [in_flag, in_total - in_flag],
-            [out_flag, out_total - out_flag],
-        ],
-        dtype=float,
-    )
-    if np.any(table < 0) or in_total == 0 or out_total == 0:
-        return 1.0
-    row_sums = table.sum(axis=1, keepdims=True)
-    col_sums = table.sum(axis=0, keepdims=True)
-    total = float(table.sum())
-    if total == 0.0:
-        return 1.0
-    expected = (row_sums @ col_sums) / total
-    if np.any(expected < 5.0):
-        _, pval = fisher_exact(table, alternative="two-sided")
-        return float(pval)
-    _, pval, _, _ = chi2_contingency(table, correction=False)
-    return float(pval)
+# Interviewers differ for ordinary reasons, and with enough interviews any difference turns
+# "significant". A flag therefore also needs a gap worth a supervisor's time.
+# metric -> (direction that matters: +1 higher, -1 lower, 0 either; smallest gap)
+MIN_EFFECT: dict[str, tuple[int, float]] = {
+    "dk_refusal_rate": (1, 5.0),  # percentage points above colleagues
+    "duplicate_fp_rate": (1, 5.0),
+    "straightline_rate": (1, 10.0),
+    "duration": (-1, 0.8),  # standard deviations; slower than colleagues is not a problem
+    "outcome": (0, 0.5),
+}
 
 
-def _numeric_diff_test(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
-    """Return (two-sided Mann–Whitney p-value, approximate Hedges' g effect size)."""
-    a = a[np.isfinite(a)]
-    b = b[np.isfinite(b)]
-    if a.size < 3 or b.size < 3:
-        return 1.0, 0.0
-    if (
-        float(np.std(a)) == 0.0
-        and float(np.std(b)) == 0.0
-        and float(np.mean(a)) == float(np.mean(b))
-    ):
-        return 1.0, 0.0
-    _, pval = mannwhitneyu(a, b, alternative="two-sided")
-    n1, n2 = a.size, b.size
-    var_pool = ((n1 - 1) * np.var(a, ddof=1) + (n2 - 1) * np.var(b, ddof=1)) / max(1, n1 + n2 - 2)
-    sd_pool = float(np.sqrt(max(0.0, var_pool)))
-    if sd_pool == 0.0:
-        g = 0.0
-    else:
-        d = (float(np.mean(a)) - float(np.mean(b))) / sd_pool
-        j = 1.0 - 3.0 / max(1.0, 4.0 * (n1 + n2 - 2) - 1.0)
-        g = float(d * j)
-    return float(pval), g
+def _matching_groups(
+    df: pd.DataFrame, is_enum: pd.Series, pool: pd.Series, candidates: list[str]
+) -> tuple[str | None, pd.Series]:
+    """Pick the finest area in which this interviewer can be compared with colleagues.
+
+    Returns (column, rows usable for the comparison). An area is used only if at least
+    half of the interviewer's rows fall where a colleague also worked.
+    """
+    for col in candidates:
+        mine = set(df.loc[is_enum, col].dropna())
+        shared = mine & set(df.loc[pool & ~is_enum, col].dropna())
+        rows = pool & df[col].isin(shared)
+        if shared and (rows & is_enum).sum() >= 0.5 * is_enum.sum():
+            return col, rows
+    return None, pool
 
 
 def audit_enumerators(
@@ -92,6 +67,8 @@ def audit_enumerators(
     sentinels: tuple[Any, ...] = DEFAULT_SENTINELS,
     min_enumerator_n: int = 15,
     fdr_alpha: float = 0.05,
+    psu_col: str | None = None,
+    exclude_from_fingerprint: set[str] | None = None,
 ) -> CheckResult:
     """Compare enumerator workloads, quality metrics, and statistical review flags."""
     if enumerator_col not in df.columns:
@@ -120,8 +97,8 @@ def audit_enumerators(
             status="SKIPPED",
             score=None,
             summary=(
-                f"Need at least 2 enumerators with >= {min_enumerator_n} interviews for "
-                f"comparison (found {len(eligible_enums)})."
+                f"Comparing needs two interviewers with at least {min_enumerator_n} interviews "
+                f"each; this file has {len(eligible_enums)}."
             ),
             notes=notes,
         )
@@ -133,12 +110,13 @@ def audit_enumerators(
         axis=1
     )
 
+    # Weights and timestamps differ between a copied interview and its source, so they must
+    # stay out of the fingerprint or every copy is missed.
     excl = {c for c in (id_col, enumerator_col, duration_col) if c is not None}
+    excl |= set(exclude_from_fingerprint or set())
     dup_fp = duplicate_fingerprint_mask(df, exclude_cols=excl)
     straight = (
-        straightlining_mask(df, battery_cols)
-        if battery_cols
-        else pd.Series(False, index=df.index)
+        straightlining_mask(df, battery_cols) if battery_cols else pd.Series(False, index=df.index)
     )
     dur_num = (
         pd.to_numeric(df[duration_col], errors="coerce")
@@ -146,12 +124,14 @@ def audit_enumerators(
         else None
     )
     out_num = (
-        pd.to_numeric(df[outcome_col], errors="coerce")
+        pd.to_numeric(
+            df[outcome_col].mask(sentinel_mask(df[outcome_col], sentinels)), errors="coerce"
+        )
         if outcome_col and outcome_col in df.columns
         else None
     )
 
-    has_strata = bool(strata_col and strata_col in df.columns)
+    areas = [c for c in (psu_col, strata_col) if c and c in df.columns]
     eligible_mask = enum_s.isin(eligible_enums)
 
     # Run leave-one-enumerator-out tests on all eligible enumerators
@@ -191,113 +171,89 @@ def audit_enumerators(
             continue
 
         m_rest = eligible_mask & ~m_e
-        e_strata = set(df.loc[m_e, strata_col].dropna()) if has_strata else set()
-        m_rest_stratum = (
-            m_rest & df[strata_col].isin(e_strata) if has_strata and e_strata else None
-        )
+        area_col, matched = _matching_groups(df, m_e, eligible_mask, areas)
+        labels = df.loc[matched, area_col].astype(str).to_numpy() if area_col else None
+        no_overlap = bool(areas) and area_col is None
 
-        # Binary quality tests: DK/Refusal, Duplicate fingerprint, Straightlining
-        binary_metrics: list[tuple[str, pd.Series]] = [
-            ("dk_refusal_rate", dk_any),
-            ("duplicate_fp_rate", dup_fp),
+        metrics: list[tuple[str, pd.Series, bool]] = [
+            ("dk_refusal_rate", dk_any, True),
+            ("duplicate_fp_rate", dup_fp, True),
         ]
         if battery_cols and len(battery_cols) >= 3:
-            binary_metrics.append(("straightline_rate", straight))
+            metrics.append(("straightline_rate", straight, True))
+        if dur_num is not None:
+            metrics.append(("duration", dur_num, False))
+        if out_num is not None:
+            metrics.append(("outcome", out_num, False))
 
-        for m_name, b_series in binary_metrics:
-            in_hits = int(b_series.loc[m_e].sum())
-            out_hits = int(b_series.loc[m_rest].sum())
-            in_rate = in_hits / n_int
-            out_rate = out_hits / int(m_rest.sum())
-            pval = _binary_rate_pvalue(in_hits, n_int, out_hits, int(m_rest.sum()))
-            # Only care about *worse* (higher) error rates for supervisor flagging
-            is_worse = in_rate > out_rate + 1e-12
-            within_p = None
-            if m_rest_stratum is not None and int(m_rest_stratum.sum()) >= min_enumerator_n:
-                within_p = _binary_rate_pvalue(
-                    in_hits,
-                    n_int,
-                    int(b_series.loc[m_rest_stratum].sum()),
-                    int(m_rest_stratum.sum()),
-                )
+        for m_name, series, is_rate in metrics:
+            mine, peers = series.loc[m_e].dropna(), series.loc[m_rest].dropna()
+            if len(mine) < 5 or len(peers) < 5:
+                continue
+            pool = series.loc[eligible_mask].to_numpy(dtype=float)
+            in_all = m_e.loc[eligible_mask].to_numpy()
+            local = series.loc[matched].to_numpy(dtype=float)
+            in_local = m_e.loc[matched].to_numpy()
+            if is_rate:
+                crude_p = compare_rates(pool > 0, in_all)
+                matched_p = compare_rates(local > 0, in_local, labels)
+                effect = 100.0 * float(mine.mean() - peers.mean())
+                scale = 100.0
+            else:
+                crude_p, _ = compare_values(pool, in_all)
+                matched_p, effect = compare_values(local, in_local, labels)
+                scale = 1.0
+            higher = float(mine.mean()) > float(peers.mean())
             raw_tests.append(
                 {
                     "enumerator": str(enum_id),
                     "metric": m_name,
-                    "enum_value": round(100.0 * in_rate, 2),
-                    "peer_value": round(100.0 * out_rate, 2),
-                    "effect_size": round(100.0 * (in_rate - out_rate), 2),
-                    "p_value": pval,
-                    "within_stratum_p": None if within_p is None else round(within_p, 5),
-                    "direction_note": "higher_than_peers" if is_worse else "lower_than_peers",
-                    "actionable": is_worse,
-                }
-            )
-
-        # Continuous metrics: duration and outcome
-        for m_name, num_s in (("duration", dur_num), ("outcome", out_num)):
-            if num_s is None:
-                continue
-            a = num_s.loc[m_e].dropna().to_numpy(dtype=float)
-            b = num_s.loc[m_rest].dropna().to_numpy(dtype=float)
-            if a.size < 5 or b.size < 5:
-                continue
-            pval, hedges_g = _numeric_diff_test(a, b)
-            within_p = None
-            if m_rest_stratum is not None:
-                b_strat = num_s.loc[m_rest_stratum].dropna().to_numpy(dtype=float)
-                if b_strat.size >= min_enumerator_n:
-                    within_p, _ = _numeric_diff_test(a, b_strat)
-            raw_tests.append(
-                {
-                    "enumerator": str(enum_id),
-                    "metric": m_name,
-                    "enum_value": round(float(np.mean(a)), 2),
-                    "peer_value": round(float(np.mean(b)), 2),
-                    "effect_size": round(hedges_g, 3),
-                    "p_value": pval,
-                    "within_stratum_p": None if within_p is None else round(within_p, 5),
+                    "enum_value": round(scale * float(mine.mean()), 2),
+                    "peer_value": round(scale * float(peers.mean()), 2),
+                    "effect_size": round(effect, 3),
+                    "p_value": crude_p,
+                    "matched_p": matched_p if np.isfinite(matched_p) else 1.0,
+                    "matched_on": area_col or ("nothing" if no_overlap else "all interviews"),
                     "direction_note": (
-                        "shorter_than_peers"
-                        if m_name == "duration" and np.mean(a) < np.mean(b)
-                        else (
-                            "lower_than_peers"
-                            if np.mean(a) < np.mean(b)
-                            else "higher_than_peers"
-                        )
+                        "higher_than_peers"
+                        if higher
+                        else ("shorter_than_peers" if m_name == "duration" else "lower_than_peers")
                     ),
-                    "actionable": True,
+                    "actionable": effect * MIN_EFFECT[m_name][0] >= MIN_EFFECT[m_name][1]
+                    if MIN_EFFECT[m_name][0]
+                    else abs(effect) >= MIN_EFFECT[m_name][1],
+                    "no_overlap": no_overlap,
                 }
             )
 
     # Apply Benjamini-Hochberg FDR across all executed tests
-    pvals = [t["p_value"] for t in raw_tests]
-    qvals = benjamini_hochberg(pvals)
+    qvals = benjamini_hochberg([t["matched_p"] for t in raw_tests])
+    crude_q = benjamini_hochberg([t["p_value"] for t in raw_tests])
     flagged_tests: list[dict[str, Any]] = []
     flag_counts_by_enum: dict[str, int] = {}
 
-    for test, qv in zip(raw_tests, qvals):
-        q_float = float(qv) if np.isfinite(qv) else 1.0
-        test["q_value"] = round(q_float, 5)
-        test["p_value"] = round(float(test["p_value"]), 5)
-        # Duration flags matter when meaningfully faster or shifted; binary flags when worse
-        sig_effect = True
-        if test["metric"] in ("duration", "outcome"):
-            sig_effect = abs(test["effect_size"]) >= 0.35
-        confounded = (
-            test["within_stratum_p"] is not None and test["within_stratum_p"] >= fdr_alpha
-        )
-        test["likely_stratum_confounded"] = bool(confounded)
-        if q_float < fdr_alpha and test["actionable"] and sig_effect and not confounded:
+    for test, qv, cq in zip(raw_tests, qvals, crude_q):
+        test["q_value"] = round(float(qv) if np.isfinite(qv) else 1.0, 5)
+        no_overlap = test.pop("no_overlap")
+        actionable = test.pop("actionable")
+        crude_effect = abs(test["enum_value"] - test["peer_value"]) > 0
+        if test["q_value"] < fdr_alpha and actionable and not no_overlap:
             flagged_tests.append(test)
-            e_key = test["enumerator"]
-            flag_counts_by_enum[e_key] = flag_counts_by_enum.get(e_key, 0) + 1
-        elif q_float < fdr_alpha and test["actionable"] and sig_effect and confounded:
-            notes.append(
-                f"Enumerator '{test['enumerator']}' differed globally on '{test['metric']}' "
-                f"(q={q_float:.4f}), but NOT within matched strata "
-                f"(p={test['within_stratum_p']:.3f}) — likely district/area confounding."
+            key = test["enumerator"]
+            flag_counts_by_enum[key] = flag_counts_by_enum.get(key, 0) + 1
+        elif cq < fdr_alpha and crude_effect and (no_overlap or test["q_value"] >= fdr_alpha):
+            why = (
+                "worked where no colleague did, so the area and the interviewer cannot be separated"
+                if no_overlap
+                else f"but not against colleagues in the same {test['matched_on']} "
+                f"(p={test['matched_p']:.3f}) - likely district/area confounding"
             )
+            notes.append(
+                f"Enumerator '{test['enumerator']}' differed overall on '{test['metric']}' "
+                f"(q={cq:.4f}), {why}."
+            )
+        test["p_value"] = round(float(test["p_value"]), 5)
+        test["matched_p"] = round(float(test["matched_p"]), 5)
 
     for row in summary_rows:
         row["n_fdr_flags"] = flag_counts_by_enum.get(row["enumerator"], 0)
@@ -335,10 +291,21 @@ def audit_enumerators(
         max(0.0, 100.0 - len(flagged_tests) * 15.0 - max(0.0, (icc_outcome or 0.0) - 0.05) * 80.0),
         2,
     )
-    summary = (
-        f"Audited {len(eligible_enums)} eligible enumerators ({len(raw_tests)} BH-FDR tests at "
-        f"alpha={fdr_alpha}): {len(flagged_enums)} enumerator(s) raised "
-        f"{len(flagged_tests)} statistical review flag(s)."
+    n_flagged = len(flagged_enums)
+    if n_flagged:
+        summary = (
+            f"{n_flagged} of {len(eligible_enums)} interviewers "
+            f"{'differs' if n_flagged == 1 else 'differ'} from colleagues by more than chance "
+            "and place explain."
+        )
+    else:
+        summary = (
+            f"None of the {len(eligible_enums)} interviewers stands out from colleagues working "
+            "in the same places."
+        )
+    notes.append(
+        f"{len(raw_tests)} tests with the false discovery rate held at {fdr_alpha:g} "
+        "(Benjamini-Hochberg)."
     )
 
     tables: dict[str, list[dict[str, Any]]] = {"enumerator_summary": summary_rows}

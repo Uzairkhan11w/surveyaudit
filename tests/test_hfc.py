@@ -16,20 +16,38 @@ from surveyaudit.hfc import (
 )
 
 
-def test_duplicates_catch_id_and_whitespace_cloned_fingerprints() -> None:
-    df = pd.DataFrame(
-        {
-            "id": ["R1", "R2", "R3", "R4", "R2"],
-            "district": ["Srinagar", "Baramulla", " srinagar ", "Anantnag", "Baramulla"],
-            "income": [100.0, 200.0, 100.0, 300.0, 200.0],
-            "note": [np.nan, "ok", np.nan, "ok", "ok"],
-        }
-    )
+def _answers(n: int, seed: int = 1) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame({"id": [f"R{i}" for i in range(n)]})
+    df["district"] = rng.choice(["Srinagar", "Baramulla", "Anantnag"], n)
+    df["income"] = rng.lognormal(9, 0.6, n).round(-1)
+    df["land"] = rng.gamma(2.0, 3.0, n).round(1)
+    df["note"] = rng.choice(["ok", "gate locked", None], n, p=[0.6, 0.1, 0.3])
+    for q in range(6):
+        df[f"q{q}"] = rng.integers(1, 6, n)
+    return df
+
+
+def test_duplicates_catch_repeated_ids_and_copies_that_differ_in_spacing() -> None:
+    df = _answers(200)
+    df.loc[1, "id"] = " r0"  # the same ID typed differently
+    df.loc[50] = df.loc[20]
+    df.loc[50, "id"] = "NEW"
+    df.loc[50, "district"] = f" {df.loc[20, 'district'].lower()} "
     res = audit_duplicates(df, id_col="id")
-    assert res.metrics["duplicate_id_rows"] == 2  # rows 1 and 4
-    assert res.metrics["suspected_clone_rows"] == 2  # rows 0 and 2 (different IDs, same answers)
-    assert set(res.flagged_indices) == {0, 1, 2, 4}
-    assert res.status in ("WARNING", "FAIL")
+    assert res.metrics["duplicate_id_rows"] == 2
+    assert res.metrics["suspected_clone_rows"] == 2
+    assert set(res.flagged_indices) == {0, 1, 20, 50}
+
+
+def test_identical_answers_in_a_short_questionnaire_are_not_called_copies() -> None:
+    rng = np.random.default_rng(3)
+    age = rng.integers(18, 60, 400)
+    df = pd.DataFrame({"id": range(400), "age": age, "parent_age": age + 27, "sex": age % 2})
+    res = audit_duplicates(df, id_col="id")
+    assert res.status == "PASS"
+    assert res.metrics["chance_matches_ignored"] > 300
+    assert "chance" in " ".join(res.notes)
 
 
 def test_duration_handles_constant_mad_zero_and_flags_speeders() -> None:

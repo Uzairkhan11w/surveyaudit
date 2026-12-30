@@ -1,229 +1,88 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>surveyaudit — Automated Statistical QA for Survey Microdata</title>
-<meta name="description" content="Open-source Python package for demographic age-heaping, Kish DEFF weighting diagnostics, guardrailed Benford's Law, leak-free MAR checks, and High-Frequency Field Checks.">
-<style>
-  :root {
-    --bg: #f8fafc;
-    --surface: #ffffff;
-    --ink: #0f172a;
-    --muted: #475569;
-    --border: #e2e8f0;
-    --teal: #0f766e;
-    --teal-soft: #ccfbf1;
-    --blue: #1d4ed8;
-    --amber-bg: #fffbeb;
-    --amber-border: #fcd34d;
-    --amber-ink: #78350f;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--ink);
-    line-height: 1.6;
-  }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 22px; }
-  nav {
-    display: flex; justify-content: space-between; align-items: center;
-    padding: 18px 0; border-bottom: 1px solid var(--border);
-  }
-  .brand { font-weight: 800; font-size: 1.15rem; color: var(--ink); text-decoration: none; }
-  .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.92rem; }
-  .nav-links a { color: var(--muted); text-decoration: none; font-weight: 500; }
-  .nav-links a:hover { color: var(--teal); }
-  .hero { padding: 56px 0 38px 0; text-align: center; }
-  .pill {
-    display: inline-block; background: var(--teal-soft); color: var(--teal);
-    padding: 4px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 700;
-    margin-bottom: 16px;
-  }
-  h1 { font-size: clamp(2rem, 4.5vw, 3rem); margin: 0 0 14px 0; line-height: 1.15; letter-spacing: -0.02em; }
-  .subtitle { max-width: 720px; margin: 0 auto 28px auto; color: var(--muted); font-size: 1.1rem; }
-  .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-  .btn {
-    display: inline-block; padding: 11px 20px; border-radius: 8px;
-    font-weight: 600; text-decoration: none; font-size: 0.95rem;
-    border: 1px solid var(--border); background: var(--surface); color: var(--ink);
-  }
-  .btn.primary { background: var(--teal); color: #ffffff; border-color: var(--teal); }
-  .btn:hover { opacity: 0.92; }
-  .notice {
-    margin: 26px 0 0 0; background: var(--amber-bg); border: 1px solid var(--amber-border);
-    color: var(--amber-ink); border-radius: 10px; padding: 12px 16px; font-size: 0.9rem;
-  }
-  section { padding: 34px 0; }
-  h2 { font-size: 1.5rem; margin: 0 0 14px 0; }
-  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
-  .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    padding: 20px 22px;
-  }
-  .card h3 { margin: 0 0 8px 0; font-size: 1.08rem; }
-  .card p { margin: 0; color: var(--muted); font-size: 0.93rem; }
-  .stat-num { font-size: 1.85rem; font-weight: 800; color: var(--teal); line-height: 1.1; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); }
-  th { background: #f1f5f9; font-weight: 600; }
-  .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
-  img.chart { width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--border); background: #fff; }
-  figure { margin: 0; }
-  figcaption { font-size: 0.83rem; color: var(--muted); margin-top: 6px; text-align: center; }
-  pre {
-    background: #0f172a; color: #f1f5f9; padding: 16px 18px; border-radius: 10px;
-    overflow-x: auto; font-size: 0.86rem; line-height: 1.5; margin: 0;
-  }
-  footer {
-    margin-top: 32px; padding: 26px 0 40px 0; border-top: 1px solid var(--border);
-    color: var(--muted); font-size: 0.88rem; display: flex; flex-wrap: wrap;
-    justify-content: space-between; gap: 12px;
-  }
-  footer a { color: var(--teal); text-decoration: none; }
-</style>
+<title>surveyaudit: find the mistakes in your survey</title>
+<meta name="description" content="Drop in a survey file and see every mistake, where it is and how to fix it, in plain words. Free, and your file never leaves your computer.">
+<meta property="og:title" content="surveyaudit: find the mistakes in your survey">
+<meta property="og:description" content="See every mistake, where it is and how to fix it, in plain words. Runs in your browser, so your file never leaves your computer.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://surveyaudit.pages.dev/">
+<meta name="theme-color" content="#2f50f5">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="stylesheet" href="/assets/fonts.css">
+<link rel="stylesheet" href="/assets/report.css">
+<link rel="stylesheet" href="/assets/site.css">
+<link rel="modulepreload" href="/assets/field.js">
+<script src="/assets/report.js" defer></script>
+<script src="/assets/app.js" defer></script>
 </head>
 <body>
-<div class="wrap">
-  <nav>
-    <a class="brand" href="index.html">surveyaudit</a>
-    <div class="nav-links">
-      <a href="#validation">Real Data (PLFS 2024)</a>
-      <a href="#charts">Sample Charts</a>
-      <a href="#compare">Comparison</a>
-      <a href="demo-report.html">Demo Report</a>
-      <a href="plfs-2024-report.html">PLFS Report</a>
-      <a href="https://surveyaudit.streamlit.app/">Live App</a>
-      <a href="https://github.com/Uzairkhan11w/surveyaudit">GitHub</a>
-    </div>
-  </nav>
+<a class="skip" href="#panel">Skip to the tool</a>
+<div class="stage" id="stage">
+  <div class="field" id="field" role="img" aria-label="Three-dimensional view of the survey, one block per row"></div>
 
-  <header class="hero">
-    <div class="pill">Open-Source Python &middot; MIT License &middot; Official Statistics</div>
-    <h1>Automated Statistical Quality Assurance for Survey Microdata</h1>
-    <p class="subtitle">
-      Detect age heaping, extreme sampling weights, cloned interviews, speeding enumerators,
-      coded missingness, and Benford non-conformity &mdash; in one free, guardrailed Python toolkit
-      with self-contained offline HTML reports.
-    </p>
-    <div class="cta-row">
-      <a class="btn primary" href="https://surveyaudit.streamlit.app/">Try Live CSV Uploader</a>
-      <a class="btn" href="demo-report.html">Open Demo Audit Report</a>
-      <a class="btn" href="plfs-2024-report.html">Open Real PLFS 2024 Report</a>
-      <a class="btn" href="https://github.com/Uzairkhan11w/surveyaudit">Source on GitHub</a>
-    </div>
-    <div class="notice">
-      <strong>Ethical &amp; Statistical Note:</strong> All flags are
-      <strong>statistical review indicators &mdash; not proof of fraud</strong>.
-      Benford's Law automatically skips unsuitable fields (ages, Likert scales, fixed stipends, zero-heavy salaries).
-    </div>
+  <header class="top">
+    <a class="word" href="/"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="#ff8a70" d="M16 1l8 4-8 4-8-4z"/><path fill="#ff5230" d="M8 5l8 4v15l-8-4z"/><path fill="#d83a1b" d="M24 5l-8 4v15l8-4z"/><path fill="#fff" d="M8 16l8 4-8 4-8-4zM24 16l8 4-8 4-8-4z"/><path fill="#cfd9ff" d="M0 20l8 4v6l-8-4zM16 20l8 4v6l-8-4z"/><path fill="#9fb3ff" d="M16 20l-8 4v6l8-4zM32 20l-8 4v6l8-4z"/></svg>surveyaudit</a>
+    <div class="engine" id="engine" role="status" hidden><i></i><span></span></div>
+    <nav aria-label="Main"><a href="/methods">Methods</a><a href="/plfs-2024-report">Example</a><a href="https://github.com/Uzairkhan11w/surveyaudit">GitHub</a></nav>
   </header>
 
-  <section>
-    <div class="grid-3">
-      <div class="card">
-        <h3>Demographic Indices</h3>
-        <p>Algebraically verified <strong>Whipple's Index</strong> (including &lt;95 avoidance) and Shryock&ndash;Siegel <strong>Myers' Blended Index</strong> (0&ndash;90 scale).</p>
-      </div>
-      <div class="card">
-        <h3>Survey Weighting Health</h3>
-        <p>Overflow-safe <strong>Kish DEFF<sub>w</sub></strong>, effective sample size (<em>n</em><sub>eff</sub>), Gini coefficient, per-stratum checks, and optional cluster <strong>ICC</strong>.</p>
-      </div>
-      <div class="card">
-        <h3>Field &amp; Integrity Checks</h3>
-        <p><em>O</em>(<em>n</em>) clone fingerprints, duration speeders, straightlining, safe logic rules (zero <code>eval()</code>), leak-free CV MAR tests, and BH-FDR enumerator checks.</p>
-      </div>
+  <main class="panel" id="panel">
+    <section id="step-start">
+      <h1>Find the mistakes in your survey</h1>
+      <label class="drop" id="drop"><input type="file" id="file" accept=".csv,.tsv,.txt,text/csv">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M4 15v3.5A1.5 1.5 0 005.5 20h13a1.5 1.5 0 001.5-1.5V15"/></svg>
+        <b>Choose your file</b><span>CSV from Excel. It stays on your computer.</span></label>
+      <fieldset class="samples"><legend>Or try an invented one</legend>
+        <button type="button" data-sample="careless" aria-pressed="true">One careless interviewer</button>
+        <button type="button" data-sample="messy" aria-pressed="false">Many mistakes</button>
+        <button type="button" data-sample="honest" aria-pressed="false">No mistakes</button></fieldset>
+    </section>
+
+    <form id="step-setup" hidden>
+      <header><button class="link back" type="button" data-back>Start again</button><h2 id="file-name" tabindex="-1"></h2><p id="file-size"></p></header>
+      <div class="fields" id="fields"></div>
+      <details class="group"><summary>Questions for each check</summary><div id="picks"></div></details>
+      <details class="group"><summary>Rules your answers must obey</summary><div id="rules"></div><button class="btn line small" type="button" id="add-rule">Add a rule</button></details>
+      <div class="go"><button class="btn" type="submit" id="run">Check this survey</button></div>
+    </form>
+
+    <section id="step-result" hidden>
+      <header><button class="link back" type="button" data-back>Check another file</button><h2 id="verdict" tabindex="-1"></h2><p id="timing"></p></header>
+    </section>
+    <ol class="kinds" id="kinds"></ol>
+    <div id="after" hidden>
+      <div class="go"><button class="btn" type="button" id="save-csv">Download the rows to check</button><button class="btn line" type="button" id="save-html">Download report</button></div>
+      <button class="link" type="button" id="edit">Change columns or rules</button>
     </div>
-  </section>
+    <button class="link" type="button" id="try-sample">Run this sample yourself</button>
+    <p class="problem" id="problem" role="alert" hidden></p>
+  </main>
 
-  <section id="validation">
-    <h2>Real-World Validation: India MoSPI PLFS 2024</h2>
-    <p style="color:var(--muted); margin-top:-6px;">
-      Tested on <strong>415,549 real person-level records</strong> from India's Periodic Labour Force Survey 2024
-      (<a href="https://github.com/Vonter/india-plf-survey">Vonter/india-plf-survey</a>, ODbL v1.0 &mdash; raw microdata not bundled in repo).
-    </p>
-    <div class="grid-3" style="margin-bottom:16px;">
-      <div class="card">
-        <div class="stat-num">5.8s</div>
-        <p>Full audit runtime on <strong>415,549 rows</strong> (16 columns) on a standard laptop.</p>
-      </div>
-      <div class="card">
-        <div class="stat-num">158.3</div>
-        <p>Real adult <strong>Whipple's Index</strong> (UN: <em>Rough</em>); Myers' = <strong>14.1/90</strong>, peak on digit 0.</p>
-      </div>
-      <div class="card">
-        <div class="stat-num">2.97</div>
-        <p><strong>Kish DEFF<sub>w</sub></strong> (<em>n</em><sub>eff</sub> = 140,006 / 415,549; 33.7% efficiency). Cluster ICC = <strong>0.466</strong>.</p>
-      </div>
-    </div>
-    <div class="card">
-      <h3>Key Honest Real-Data Lessons</h3>
-      <p>
-        <strong>0 invalid ages</strong> and <strong>0 logic-rule violations</strong> confirmed clean CAPI validation in PLFS.
-        At the same time, real data surfaced why statistical maturity matters: <code>CWS Earnings (Salaried)</code>
-        (89% zeros) was <strong>auto-skipped</strong> by Benford's zero-share guardrail, while tightly clustered
-        <code>MPCE</code> triggered non-conformity (MAD = 0.0599) from legitimate economic concentration around
-        &#8377;10k&ndash;20k &mdash; not fabrication. Full mathematical details and assumptions are documented in
-        <a href="https://github.com/Uzairkhan11w/surveyaudit/blob/main/docs/methodology.md"><code>docs/methodology.md</code></a>.
-      </p>
-    </div>
-  </section>
-
-  <section id="charts">
-    <h2>Sample Report Charts (Synthetic Planted-Defect Benchmark, <em>n</em> = 1,000)</h2>
-    <div class="grid-2">
-      <figure><img class="chart" src="assets/scorecard.png" alt="Audit Scorecard"><figcaption>Executive scorecard (skipped checks excluded from denominator)</figcaption></figure>
-      <figure><img class="chart" src="assets/age_heaping.png" alt="Myers Age Heaping"><figcaption>Myers' Blended terminal-digit profile (heaping on 0 &amp; 5)</figcaption></figure>
-      <figure><img class="chart" src="assets/weights_stratum.png" alt="Stratum Kish DEFF"><figcaption>Kish DEFF<sub>w</sub> per stratum catching hidden distortion in Budgam</figcaption></figure>
-      <figure><img class="chart" src="assets/enumerators.png" alt="Enumerator Diagnostics"><figcaption>BH-FDR enumerator flags (red = verified within-stratum anomaly)</figcaption></figure>
-      <figure><img class="chart" src="assets/benford_1.png" alt="Benford Pass"><figcaption>Natural lognormal expenditure (Benford PASS)</figcaption></figure>
-      <figure><img class="chart" src="assets/benford_2.png" alt="Benford Fail"><figcaption>Fabricated uniform-digit expense (Benford FAIL)</figcaption></figure>
-    </div>
-  </section>
-
-  <section id="compare">
-    <h2>Why Not Existing Tools?</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr><th>Capability</th><th>IPA <code>ipacheck</code> (Stata)</th><th>UNPD <code>DemoTools</code> (R)</th><th><code>surveyaudit</code> (Python)</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Cost &amp; Ecosystem</td><td>Requires paid Stata</td><td>Open-source (R)</td><td><strong>MIT Open-Source (Python)</strong></td></tr>
-          <tr><td>Age Heaping (Whipple / Myers)</td><td>&mdash;</td><td>Yes</td><td><strong>Yes (+ 0/5 avoidance check)</strong></td></tr>
-          <tr><td>Weighting (Kish DEFF<sub>w</sub>, <em>n</em><sub>eff</sub>, ICC)</td><td>&mdash;</td><td>&mdash;</td><td><strong>Yes (overflow-safe + per-stratum)</strong></td></tr>
-          <tr><td>HFC Fraud Checks &amp; Safe Rules</td><td>Yes</td><td>&mdash;</td><td><strong>Yes (zero <code>eval()</code>)</strong></td></tr>
-          <tr><td>Guardrailed Benford + Leak-Free MAR</td><td>&mdash;</td><td>&mdash;</td><td><strong>Yes</strong></td></tr>
-          <tr><td>Offline HTML Report + CLI + Web UI</td><td>Logs / Excel</td><td>Functions</td><td><strong>Yes</strong></td></tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <section>
-    <h2>Quickstart</h2>
-    <pre>git clone https://github.com/Uzairkhan11w/surveyaudit.git
-cd surveyaudit
-pip install -e ".[dev,app]"
-
-# Generate the full offline audit report in 5 seconds:
-surveyaudit demo --out demo_report
-
-# Or audit any survey CSV:
-surveyaudit run your_survey.csv --out my_report</pre>
-  </section>
-
-  <footer>
-    <div>Built by <strong>Uzair Javid Khan</strong> &middot; B.Sc. (Hons. with Research) Statistics, Former MoSPI Official Statistics Intern</div>
-    <div>
-      <a href="https://surveyaudit.streamlit.app/">Live App</a> &middot;
-      <a href="https://github.com/Uzairkhan11w/surveyaudit">GitHub</a> &middot;
-      <a href="https://github.com/Uzairkhan11w/surveyaudit/blob/main/docs/methodology.md">Methodology</a>
-    </div>
-  </footer>
+  <div class="caption" id="caption"><p id="cap-name"></p><h2 id="cap-main"></h2><p id="cap-text"></p></div>
+  <article class="card sa" id="card" aria-live="polite" hidden>
+    <p class="of" id="card-of"></p>
+    <div id="card-body"></div>
+    <div class="turn"><div id="turn-example"><button type="button" id="prev" aria-label="Previous example">‹</button><span id="turn-text"></span><button type="button" id="next" aria-label="Next example">›</button></div>
+      <button class="btn small" type="button" id="next-kind">Next mistake</button></div>
+  </article>
+  <div class="tools"><label id="group-box" hidden>Group by <select id="group"></select></label>
+    <div class="zoom" role="group" aria-label="View"><button type="button" data-zoom="0.75" aria-label="Zoom out">−</button><button type="button" data-zoom="1.33" aria-label="Zoom in">+</button><button type="button" data-zoom="" aria-label="Reset the view"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 4v4h4M3.8 8a6.7 6.7 0 11-.4 4"/></svg></button></div></div>
+  <div class="dock" id="dock" role="group" aria-label="Mistakes found"></div>
+  <div class="over" id="over" hidden>Drop to check this file</div>
 </div>
+
+<section class="report" id="report" aria-label="Full report"><div id="result"></div></section>
+
+<footer class="end">
+  <div><h2>Tested on surveys where the answer is known</h2><p><b id="far">7.5%</b> of 200 honest simulated surveys set off a false alarm.</p><a href="/methods">See the methods and accuracy</a></div>
+  <div><h2>See it on a real survey</h2><p>A finished report on 415,549 people from India’s public labour force survey.</p><a href="/plfs-2024-report">Open the example</a></div>
+  <div><h2>Use it from Python</h2><pre>pip install git+https://github.com/Uzairkhan11w/surveyaudit
+surveyaudit run survey.csv --out report</pre><a href="https://github.com/Uzairkhan11w/surveyaudit">Read the code</a></div>
+  <p class="made">Made by Uzair Javid Khan, statistics student. Open source under the MIT licence.</p>
+</footer>
 </body>
 </html>

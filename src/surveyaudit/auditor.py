@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from surveyaudit.age import audit_age
 from surveyaudit.benford import audit_benford
 from surveyaudit.config import LogicRule, SurveyConfig
 from surveyaudit.enumerator import audit_enumerators
-from surveyaudit.hfc import audit_hfc
+from surveyaudit.hfc import hfc_checks
 from surveyaudit.missingness import audit_missingness
 from surveyaudit.results import CheckResult
 from surveyaudit.weights import audit_weights
@@ -74,6 +75,7 @@ class AuditReport:
     weights_used: dict[str, float] = field(default_factory=dict)
     _source_df: pd.DataFrame | None = field(default=None, repr=False)
     _id_col: str | None = field(default=None, repr=False)
+    _config: SurveyConfig | None = field(default=None, repr=False)
 
     def get_result(self, name: str) -> CheckResult | None:
         """Look up a single CheckResult by name."""
@@ -143,24 +145,27 @@ class AuditReport:
         out.write_text(render_markdown(self), encoding="utf-8")
         return out
 
-    def to_html(self, path: str | Path) -> Path:
+    def to_html(self, path: str | Path, list_rows: bool = True) -> Path:
+        """Write the report as one HTML file. Use `list_rows=False` for a public page."""
         from surveyaudit.report import render_html
 
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(render_html(self), encoding="utf-8")
+        out.write_text(render_html(self, list_rows), encoding="utf-8")
         return out
+
+    def flagged_csv(self) -> str:
+        """Return the flagged rows as CSV text, safe to open in a spreadsheet."""
+        flagged = self.flagged_records().copy()
+        for col in flagged.columns:
+            if not pd.api.types.is_numeric_dtype(flagged[col]):
+                flagged[col] = flagged[col].map(_sanitize_csv_cell)
+        return flagged.to_csv(index=False)
 
     def to_flagged_csv(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        flagged = self.flagged_records().copy()
-        for col in flagged.columns:
-            if pd.api.types.is_object_dtype(flagged[col]) or pd.api.types.is_string_dtype(
-                flagged[col]
-            ):
-                flagged[col] = flagged[col].map(_sanitize_csv_cell)
-        flagged.to_csv(out, index=False, encoding="utf-8-sig")
+        out.write_text(self.flagged_csv(), encoding="utf-8-sig", newline="")
         return out
 
 
@@ -184,78 +189,54 @@ class SurveyAuditor:
             scorecard_weights if scorecard_weights is not None else DEFAULT_SCORECARD_WEIGHTS
         )
 
-    def run(self) -> AuditReport:
-        """Execute all configured checks and return a unified AuditReport."""
-        cfg = self.config
-        results: list[CheckResult] = []
+    def run(self, only: set[str] | None = None) -> AuditReport:
+        """Run every configured check, or just those named in `only`."""
+        cfg, df = self.config, self.df
 
-        results.append(
-            audit_missingness(
-                self.df,
-                id_col=cfg.id_col,
-                sentinels=cfg.sentinels,
-                random_state=cfg.random_state,
-            )
-        )
+        def skipped(name: str, category: str, what: str) -> CheckResult:
+            return CheckResult(name, category, "SKIPPED", None, f"No {what} column was given.")
 
-        if cfg.age_col:
-            results.append(
+        checks: dict[str, Callable[[], CheckResult]] = {
+            "missingness": lambda: audit_missingness(
+                df, id_col=cfg.id_col, sentinels=cfg.sentinels, random_state=cfg.random_state
+            ),
+            "age_heaping": lambda: (
                 audit_age(
-                    self.df,
+                    df,
                     age_col=cfg.age_col,
                     whipple_age_range=cfg.whipple_age_range,
                     myers_start_age=cfg.myers_start_age,
                     myers_decades=cfg.myers_decades,
                     min_age_sample=cfg.min_age_sample,
+                    weight_col=cfg.weight_col,
+                    psu_col=cfg.psu_col,
                 )
-            )
-        else:
-            results.append(
-                CheckResult(
-                    name="age_heaping",
-                    category="Demographic Quality",
-                    status="SKIPPED",
-                    score=None,
-                    summary="No age column configured.",
-                )
-            )
-
-        if cfg.weight_col:
-            results.append(
+                if cfg.age_col
+                else skipped("age_heaping", "Demographic Quality", "age")
+            ),
+            "survey_weights": lambda: (
                 audit_weights(
-                    self.df,
+                    df,
                     weight_col=cfg.weight_col,
                     strata_col=cfg.strata_col,
                     psu_col=cfg.psu_col,
                     outcome_col=cfg.outcome_col,
+                    household_col=cfg.household_col,
+                    sentinels=cfg.sentinels,
                 )
-            )
-        else:
-            results.append(
-                CheckResult(
-                    name="survey_weights",
-                    category="Sampling Weights",
-                    status="SKIPPED",
-                    score=None,
-                    summary="No sampling weight column configured.",
-                )
-            )
-
-        results.append(
-            audit_benford(
-                self.df,
+                if cfg.weight_col
+                else skipped("survey_weights", "Sampling Weights", "sampling weight")
+            ),
+            "benford_digit_test": lambda: audit_benford(
+                df,
                 benford_cols=cfg.benford_cols,
                 min_n=cfg.benford_min_n,
                 min_log10_span=cfg.benford_min_log10_span,
-            )
-        )
-
-        results.extend(audit_hfc(self.df, cfg))
-
-        if cfg.enumerator_col:
-            results.append(
+            ),
+            **hfc_checks(df, cfg),
+            "enumerator_anomalies": lambda: (
                 audit_enumerators(
-                    self.df,
+                    df,
                     enumerator_col=cfg.enumerator_col,
                     id_col=cfg.id_col,
                     strata_col=cfg.strata_col,
@@ -265,18 +246,18 @@ class SurveyAuditor:
                     sentinels=cfg.sentinels,
                     min_enumerator_n=cfg.min_enumerator_n,
                     fdr_alpha=cfg.fdr_alpha,
+                    psu_col=cfg.psu_col,
+                    exclude_from_fingerprint={
+                        c
+                        for c in (cfg.weight_col, cfg.start_time_col, cfg.end_time_col)
+                        if c is not None
+                    },
                 )
-            )
-        else:
-            results.append(
-                CheckResult(
-                    name="enumerator_anomalies",
-                    category="Enumerator & Field Checks",
-                    status="SKIPPED",
-                    score=None,
-                    summary="No enumerator column configured.",
-                )
-            )
+                if cfg.enumerator_col
+                else skipped("enumerator_anomalies", "Enumerator & Field Checks", "interviewer")
+            ),
+        }
+        results = [check() for name, check in checks.items() if only is None or name in only]
 
         # Re-normalize scorecard weights across active (non-skipped) checks only.
         active = [r for r in results if r.is_applicable]
@@ -312,60 +293,78 @@ class SurveyAuditor:
             weights_used=norm_w,
             _source_df=self.df,
             _id_col=cfg.id_col,
+            _config=cfg,
         )
 
 
-def suggest_columns(df: pd.DataFrame) -> dict[str, Any]:
-    """Heuristically suggest SurveyConfig column mappings from a DataFrame's headers."""
-    cols = list(df.columns)
+def _rating_block(df: pd.DataFrame, names: dict[Any, str]) -> list[str]:
+    """Find the largest set of numbered questions (q1, q2, ...) sharing one short scale."""
+    blocks: dict[str, list[Any]] = {}
+    for c, name in names.items():
+        stem = re.sub(r"_?\d+_?[a-z]?$", "", name)
+        if stem == name or not pd.api.types.is_numeric_dtype(df[c]):
+            continue
+        answers = df[c].dropna()
+        if 3 <= answers.nunique() <= 11 and answers.between(0, 10).all():
+            blocks.setdefault(stem, []).append(c)
+    best = max(blocks.values(), key=len, default=[])
+    return [str(c) for c in best] if len(best) >= 3 else []
 
-    def _find(pattern: str) -> str | None:
-        rx = re.compile(pattern, re.IGNORECASE)
-        for c in cols:
-            if rx.search(str(c)):
-                return str(c)
+
+def suggest_columns(df: pd.DataFrame) -> dict[str, Any]:
+    """Guess SurveyConfig column mappings from a DataFrame's headers and contents."""
+    names = {c: re.sub(r"[^a-z0-9]+", "_", str(c).lower()).strip("_") for c in df.columns}
+
+    def _numeric(c: Any) -> bool:
+        return bool(pd.to_numeric(df[c], errors="coerce").notna().mean() > 0.5)
+
+    def _find(*patterns: str, numeric: bool = False) -> str | None:
+        for pattern in patterns:
+            for c, name in names.items():
+                if re.search(pattern, name) and (not numeric or _numeric(c)):
+                    return str(c)
         return None
 
-    def _find_all(pattern: str) -> list[str]:
-        rx = re.compile(pattern, re.IGNORECASE)
-        return [str(c) for c in cols if rx.search(str(c))]
-
-    id_col = _find(r"(interview|resp|respondent|record|household|hh)_?id$|^id$")
-    age_col = _find(r"^age$|resp.*_age|respondent_age")
-    weight_col = _find(r"weight|wt$|^wgt|sampling_wt")
-    strata_col = _find(r"strat|district|region|state|zone")
-    psu_col = _find(r"psu|cluster|village|ward|fsu")
-    enumerator_col = _find(r"enumerator|interviewer|enum_id|field_worker|surveyor")
-    duration_col = _find(r"duration|elapsed|time_taken|minutes|interview_len")
-    outcome_col = _find(r"expenditure|income|consumption|outcome|spend|earnings")
-    battery_cols = _find_all(r"likert|trust_\d+|q\d+_")
-    benford_cols = [
-        str(c)
-        for c in cols
-        if pd.api.types.is_numeric_dtype(df[c])
-        and re.search(r"expenditure|income|expense|cost|revenue|spend|output|asset", str(c), re.I)
-    ]
-    numeric_audit_cols = [
-        str(c)
-        for c in cols
-        if pd.api.types.is_numeric_dtype(df[c])
-        and str(c) not in {id_col, weight_col, duration_col, age_col}
-        and not pd.api.types.is_bool_dtype(df[c])
-        and df[c].nunique(dropna=True) >= 15
-    ][:6]
-
+    household_col = _find(r"^(household|hh)_?(id|no|number|key)$", r"^hhid$")
+    id_col = _find(
+        r"(interview|resp|respondent|record|person|member|submission|instance|case)_?id$",
+        r"^(id|uuid|key|_id)$",
+    )
+    if id_col is None:
+        id_col, household_col = household_col, None
+    weight_col = _find(r"(^|_)(weight|weights|wt|wgt|pweight|multiplier)(_|$)", numeric=True)
+    age_col = _find(r"^age(_|$)(?!group|cat)", r"(resp|respondent)_age$", numeric=True)
+    duration_col = _find(
+        r"duration|elapsed|time_taken|interview_len|survey_time|(^|_)minutes(_|$)", numeric=True
+    )
+    strata_col = _find(r"(^|_)strat(um|a)(_|$)", r"district", r"(^|_)(state|region|zone)(_|$)")
+    psu_col = _find(r"(^|_)(psu|fsu|ea|cluster)(_|$)", r"village|ward")
+    taken = {id_col, household_col, weight_col, duration_col, age_col, strata_col, psu_col}
+    not_a_quantity = r"weight|(^|_)(id|code|no|psu|fsu|unit|year|month|date|phone|pin|lat|lon)(_|$)"
+    money = r"expenditure|income|expense|cost|revenue|spend|output|asset|turnover|receipt|amount"
+    numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
     return {
         "id_col": id_col,
+        "household_col": household_col,
         "age_col": age_col,
         "weight_col": weight_col,
         "strata_col": strata_col,
         "psu_col": psu_col,
-        "enumerator_col": enumerator_col,
+        "enumerator_col": _find(r"enumerator|interviewer|surveyor|investigator|(^|_)enum(_|$)"),
         "duration_col": duration_col,
-        "outcome_col": outcome_col,
-        "benford_cols": benford_cols,
-        "battery_cols": battery_cols,
-        "numeric_audit_cols": numeric_audit_cols,
+        "outcome_col": _find(
+            r"expenditure|consumption", r"income|earning|wage|spend", numeric=True
+        ),
+        "benford_cols": [str(c) for c in numeric_cols if re.search(money, names[c])],
+        "battery_cols": _rating_block(df, names),
+        "numeric_audit_cols": [
+            str(c)
+            for c in numeric_cols
+            if str(c) not in taken
+            and not re.search(not_a_quantity, names[c])
+            and not pd.api.types.is_bool_dtype(df[c])
+            and df[c].nunique(dropna=True) >= 15
+        ][:6],
     }
 
 

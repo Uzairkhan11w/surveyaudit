@@ -10,40 +10,42 @@ psu_col: psu_id
 enumerator_col: enumerator_id
 duration_col: duration_minutes
 outcome_col: monthly_expenditure
+# household_col: household_id   # only if each row is a person, not a household
 
-# Benford candidate columns (each column is automatically gated by suitability checks!)
+# Money amounts to test for invented digits (unsuitable columns are left out automatically)
 benford_cols:
-  - monthly_expenditure
+  - asset_value
   - fabricated_expense
   - age
   - likert_trust_1
   - fixed_stipend
 
-# Likert / matrix question battery for straightlining detection
+# Rating questions that share a scale
 battery_cols:
   - likert_trust_1
   - likert_trust_2
   - likert_trust_3
   - likert_trust_4
 
-# Numeric columns screened with skew-aware Tukey 1.5*IQR + Modified Z-scores
+# Numbers to check for extreme values
 numeric_audit_cols:
   - monthly_expenditure
   - household_size
 
-# Statistical guardrails
+# Settings for the checks (these are the defaults)
 whipple_age_range: [23, 62]
 myers_start_age: 10
 myers_decades: 7
 min_age_sample: 100
 min_enumerator_n: 15
+near_duplicate_share: 0.85
 min_duration_minutes: 10.0
 fdr_alpha: 0.05
 benford_min_n: 100
 benford_min_log10_span: 2.0
 random_state: 42
 
-# Safe declarative logic rules (never uses Python eval/exec)
+# Rules every row must obey
 rules:
   - name: valid_age_range
     column: age

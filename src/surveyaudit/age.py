@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from surveyaudit.results import CheckResult
+from surveyaudit.stats_utils import count_of, ratio_with_cluster_se
 
 
 def whipple_quality_label(index: float) -> str:
@@ -176,6 +177,65 @@ def myers_blended_index(
     return myers, digit_table, n_in_span
 
 
+def whipple_interval(
+    ages: np.ndarray | pd.Series,
+    age_range: tuple[int, int] = (23, 62),
+    weights: np.ndarray | None = None,
+    clusters: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Whipple's Index with a standard error, optionally weighted and cluster-robust.
+
+    The index is 500 times the share of band ages ending in 0 or 5, so its standard
+    error is that of an ordinary survey ratio (see `ratio_with_cluster_se`).
+    """
+    a = np.asarray(ages, dtype=float)
+    ok = np.isfinite(a)
+    r = np.where(ok, np.round(np.where(ok, a, 0.0)), -1.0)
+    band = (r >= age_range[0]) & (r <= age_range[1])
+    share, se = ratio_with_cluster_se(band & (r % 5 == 0), band, weights, clusters)
+    return {
+        "index": 500.0 * share,
+        "se": 500.0 * se,
+        "low": 500.0 * (share - 1.96 * se),
+        "high": 500.0 * (share + 1.96 * se),
+        "z": (share - 0.2) / se if se and np.isfinite(se) and se > 0 else float("nan"),
+    }
+
+
+def myers_noise(
+    ages: np.ndarray | pd.Series,
+    observed: float,
+    start_age: int = 10,
+    n_decades: int = 7,
+    n_effective: float | None = None,
+    n_sims: int = 1000,
+) -> tuple[float, float]:
+    """Return (p-value, Myers' index expected from chance alone) at this sample size.
+
+    Myers' index cannot be negative, so a small honest survey still scores above
+    zero (about 13 at n = 100). The no-heaping population is the observed age
+    distribution smoothed over ten years, which removes any digit preference.
+    """
+    arr = np.asarray(ages, dtype=float)
+    r = np.round(arr[np.isfinite(arr)]).astype(int)
+    n_ages = 10 * (n_decades + 1)
+    r = r[(r >= start_age) & (r < start_age + n_ages)] - start_age
+    n = int(round(n_effective if n_effective else r.size))
+    if r.size == 0 or n < 1:
+        return float("nan"), float("nan")
+    counts = np.bincount(r, minlength=n_ages).astype(float)
+    kernel = np.r_[0.5, np.ones(9), 0.5]
+    smooth = np.convolve(counts, kernel, "same") / np.convolve(np.ones(n_ages), kernel, "same")
+    draws = np.random.default_rng(20240602).multinomial(n, smooth / smooth.sum(), size=n_sims)
+    decades = draws.reshape(n_sims, n_decades + 1, 10)
+    d = np.arange(10)
+    blended = (d + 1) * decades[:, :-1].sum(axis=1) + (9 - d) * decades[:, 1:].sum(axis=1)
+    totals = np.maximum(blended.sum(axis=1, keepdims=True), 1)
+    null = 0.5 * np.abs(100.0 * blended / totals - 10.0).sum(axis=1)
+    # A smooth population is not perfectly linear, so centre on what the smooth curve gives.
+    return float((np.sum(null >= observed - 1e-9) + 1) / (n_sims + 1)), float(null.mean())
+
+
 def _age_score(whipple: float | None, myers: float | None) -> float:
     """Convert Whipple & Myers indices into an interpretable 0–100 quality score."""
     parts: list[float] = []
@@ -198,8 +258,16 @@ def audit_age(
     myers_start_age: int = 10,
     myers_decades: int = 7,
     min_age_sample: int = 100,
+    weight_col: str | None = None,
+    psu_col: str | None = None,
 ) -> CheckResult:
-    """Run full demographic age-quality diagnostics on a survey DataFrame."""
+    """Run full demographic age-quality diagnostics on a survey DataFrame.
+
+    An alarm needs size (the UN cutoffs) and evidence (more than sampling noise).
+    The headline index is unweighted because it judges the interviews themselves; a
+    weighted version is added when a weight column is known, and standard errors
+    respect PSU clustering when a PSU column is known.
+    """
     if age_col not in df.columns:
         return CheckResult(
             name="age_heaping",
@@ -239,7 +307,7 @@ def audit_age(
             category="Demographic Quality",
             status="SKIPPED",
             score=None,
-            summary="No valid integer ages fell inside the standard Whipple/Myers age bands.",
+            summary="Nobody in this file is in the age range the check uses (10 to 89).",
             metrics=meta,
             flagged_indices=meta["flagged_indices"],
             notes=notes,
@@ -263,20 +331,49 @@ def audit_age(
         "(0 = no preference, 90 = all ages on one digit); Whipple checks only digits 0 and 5."
     )
 
-    # Determine status from UN Whipple tiers (including 0/5 avoidance) + Myers magnitude
-    if (w_finite and (w_val >= 125.0 or w_val < 80.0)) or (m_finite and m_val >= 20.0):
+    raw_ages = pd.to_numeric(df[age_col], errors="coerce").to_numpy(dtype=float)
+    usable = np.isfinite(raw_ages) & (raw_ages >= 0) & (raw_ages <= 120)
+    psu = df.loc[usable, psu_col].to_numpy() if psu_col and psu_col in df.columns else None
+    w_ci = whipple_interval(raw_ages[usable], whipple_age_range, clusters=psu)
+    w_weighted: dict[str, float] | None = None
+    if weight_col and weight_col in df.columns:
+        wt = pd.to_numeric(df[weight_col], errors="coerce").to_numpy(dtype=float)[usable]
+        wt = np.where(np.isfinite(wt) & (wt > 0), wt, 0.0)
+        if wt.sum() > 0:
+            w_weighted = whipple_interval(raw_ages[usable], whipple_age_range, wt, psu)
+
+    # Clustering shrinks the information in the sample; carry the same factor over to Myers.
+    srs_se = 500.0 * np.sqrt(max(w_val / 500.0 * (1 - w_val / 500.0), 0.0) / w_n) if w_n else 0.0
+    design = max(1.0, (w_ci["se"] / srs_se) ** 2) if srs_se > 0 and w_ci["se"] > 0 else 1.0
+    m_p, m_chance = myers_noise(
+        clean_ages, m_val, myers_start_age, myers_decades, n_effective=m_n / design
+    )
+    # A constant digit pattern has no sampling error at all, so it counts as evidence.
+    w_evidence = bool(w_finite and (abs(w_ci["z"]) > 2.576 if w_ci["se"] > 0 else w_val != 100.0))
+    m_evidence = bool(m_finite and m_p < 0.01)
+
+    if (w_evidence and (w_val >= 125.0 or w_val < 80.0)) or (m_evidence and m_val >= 20.0):
         status = "FAIL"
     elif (
-        (w_finite and (w_val >= 110.0 or w_val < 95.0))
-        or (m_finite and m_val >= 10.0)
+        (w_evidence and (w_val >= 110.0 or w_val < 90.0))
+        or (m_evidence and m_val >= 10.0)
         or meta["invalid_range_count"] > 0
         or meta["unparseable_count"] > 0
     ):
         status = "WARNING"
     else:
         status = "PASS"
+    if status == "PASS" and w_finite and (w_val >= 110.0 or w_val < 90.0 or m_val >= 10.0):
+        notes.append(
+            f"The indices look high, but a sample this small (n={w_n} in the Whipple band) "
+            "produces values like these by chance, so nothing is flagged."
+        )
 
-    score = _age_score(w_val if w_finite else None, m_val if m_finite else None)
+    # Score only what sampling noise cannot explain.
+    score = _age_score(
+        (w_val if w_evidence else 100.0) if w_finite else None,
+        (max(0.0, m_val - m_chance) if m_evidence else 0.0) if m_finite else None,
+    )
     myers_upper = myers_start_age + 10 * (myers_decades + 1) - 1
 
     top_digit = None
@@ -284,19 +381,37 @@ def audit_age(
         top_entry = max(m_table.values(), key=lambda r: r["deviation_from_10"])
         top_digit = int(top_entry["digit"])
 
-    w_text = f"{w_val:.1f} ({w_label})" if w_finite else "N/A"
-    m_text = f"{m_val:.1f}/90" if m_finite else "N/A"
-    summary = (
-        f"Whipple's Index is {w_text} and Myers' Blended Index is {m_text}"
-        + (f", with heaviest preference on digit {top_digit}." if top_digit is not None else ".")
-    )
+    w_text = f"{w_val:.1f} (UN rating: {w_label})" if w_finite else "not available"
+    m_text = f"{m_val:.1f} out of 90" if m_finite else "not available"
+    notes.insert(0, f"Whipple's index: {w_text}. Myers' blended index: {m_text}.")
+    if w_evidence and w_val >= 110.0:
+        summary = (
+            f"Ages ending in 0 or 5 are reported {w_val - 100.0:.0f}% more often than they "
+            "should be."
+        )
+    elif w_evidence and w_val < 90.0:
+        summary = f"Ages ending in 0 or 5 are {100.0 - w_val:.0f}% rarer than they should be."
+    elif m_evidence and m_val >= 10.0:
+        summary = f"Ages ending in {top_digit} are reported more often than they should be."
+    elif w_finite:
+        summary = "Ages ending in 0 or 5 are about as common as they should be."
+    else:
+        summary = "Too few people aged 23 to 62 to measure rounding to 0 and 5."
+    n_bad = meta["invalid_range_count"] + meta["unparseable_count"]
+    if n_bad:
+        summary += f" {count_of(n_bad, 'age is', 'ages are')} impossible or unreadable."
 
     metrics: dict[str, Any] = {
         "whipple_index": round(w_val, 2) if w_finite else None,
+        "whipple_ci_low": round(w_ci["low"], 1) if np.isfinite(w_ci["se"]) else None,
+        "whipple_ci_high": round(w_ci["high"], 1) if np.isfinite(w_ci["se"]) else None,
+        "whipple_weighted": round(w_weighted["index"], 2) if w_weighted else None,
         "whipple_un_rating": w_label,
         "whipple_band": f"{whipple_age_range[0]}-{whipple_age_range[1]}",
         "whipple_n": w_n,
         "myers_index": round(m_val, 2) if m_finite else None,
+        "myers_expected_by_chance": round(m_chance, 2) if np.isfinite(m_chance) else None,
+        "myers_pvalue": round(m_p, 4) if np.isfinite(m_p) else None,
         "myers_scale": "0-90",
         "myers_span": f"{myers_start_age}-{myers_upper}",
         "myers_n": m_n,
@@ -310,6 +425,8 @@ def audit_age(
     tables: dict[str, list[dict[str, Any]]] = {}
     if m_table:
         tables["myers_digit_profile"] = [m_table[d] for d in range(10)]
+    per_age = np.bincount(clean_ages, minlength=100)[:100] if clean_ages.size else np.zeros(100)
+    tables["age_counts"] = [{"age": i, "count": int(c)} for i, c in enumerate(per_age)]
 
     return CheckResult(
         name="age_heaping",

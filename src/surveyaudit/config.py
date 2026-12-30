@@ -24,6 +24,8 @@ SAFE_OPS: tuple[str, ...] = (
 
 # Common coded missing-value sentinels in official and household surveys.
 # Note: 99 is intentionally excluded because it is a valid value for age/percent fields.
+# 999 and 9999 count as codes only when they sit far above every other value in the column,
+# so a household that really spent 9,999 is never treated as a refusal.
 DEFAULT_SENTINELS: tuple[Any, ...] = (
     -99,
     -999,
@@ -100,6 +102,7 @@ class SurveyConfig:
     """Column mappings and statistical guardrail thresholds for SurveyAuditor."""
 
     id_col: str | None = None
+    household_col: str | None = None
     age_col: str | None = None
     weight_col: str | None = None
     strata_col: str | None = None
@@ -121,6 +124,7 @@ class SurveyConfig:
     min_age_sample: int = 100
     min_enumerator_n: int = 15
     min_duration_minutes: float | None = None
+    near_duplicate_share: float = 0.85
     fdr_alpha: float = 0.05
     benford_min_n: int = 100
     benford_min_log10_span: float = 2.0

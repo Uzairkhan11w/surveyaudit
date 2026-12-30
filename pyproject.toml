@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "surveyaudit"
-version = "0.1.0"
-description = "Automated statistical quality assurance, integrity auditing, and high-frequency field checks for survey microdata."
+version = "0.2.0"
+description = "Find bad interviews in survey data: rounded ages, copied records, rushed interviewers, hidden codes and distorted weights."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -36,19 +36,16 @@ dependencies = [
     "scipy>=1.10",
     "pandas>=2.0",
     "scikit-learn>=1.3",
-    "matplotlib>=3.7",
 ]
 
 [project.urls]
 Homepage = "https://surveyaudit.pages.dev/"
 Repository = "https://github.com/Uzairkhan11w/surveyaudit"
-"Live App" = "https://surveyaudit.streamlit.app/"
 Documentation = "https://github.com/Uzairkhan11w/surveyaudit/blob/main/docs/methodology.md"
 Issues = "https://github.com/Uzairkhan11w/surveyaudit/issues"
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6.0"]
-app = ["streamlit>=1.36"]
 dev = ["pytest>=8.0", "ruff>=0.6", "PyYAML>=6.0", "build>=1.2"]
 
 [project.scripts]
@@ -56,6 +53,9 @@ surveyaudit = "surveyaudit.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+surveyaudit = ["web/*.css", "web/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

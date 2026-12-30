@@ -1,105 +1,108 @@
-# `surveyaudit` Methodology & Mathematical Reference
+# Methods
 
-This document records the exact statistical definitions, assumptions, guardrails, and known limitations implemented in `surveyaudit v0.1.0`.
+What each check computes, when it raises an alarm, and what it cannot see. Written for version 0.2.0.
 
----
+One rule runs through all ten checks: **an alarm needs a gap that is large enough to matter and too large to be chance.** Either condition alone produces noise. A small survey shows big gaps by luck, and a big survey makes trivial gaps "significant".
 
-## 1. Demographic Age Heaping (`age.py`)
+## 1. Rounded ages (`age.py`)
 
-### Whipple's Index
-Evaluated over the standard adult band $x \in [23, 62]$ inclusive (40 years; configurable as long as the span length is divisible by 5):
+**Whipple's index** over ages 23 to 62:
 
-$$W = 5 \cdot \frac{\sum_{x \in [23,62],\, x \bmod 5 = 0} P_x}{\sum_{x=23}^{62} P_x} \times 100$$
+$$W = 500 \cdot \frac{\text{people whose age ends in 0 or 5}}{\text{all people aged 23 to 62}}$$
 
-- **Scale:** `100` (no preference for 0/5) to `500` (every person ends in 0 or 5).
-- **Analytical invariance:** Equals **exactly `100.0`** on any uniform or linearly declining population $P_x = A - Bx$ (both numerator and denominator share mean age `42.5`).
-- **Thresholds:** `< 95` Avoidance of 0/5 (Atypical) | `95–104.9` Highly Accurate | `105–109.9` Fairly Accurate | `110–124.9` Approximate | `125–174.9` Rough | `>= 175` Very Rough.
+100 means no rounding, 500 means every age ends in 0 or 5. The index equals exactly 100 for any population that declines in a straight line with age.
 
-### Myers' Blended Index
-Shryock–Siegel standard over `start_age=10`, `n_decades=7` (ages `10–89` inclusive):
-- $S_d^{(1)} = \sum_{k=0}^{6} P_{10 + 10k + d}$ (ages `10–79`)
-- $S_d^{(2)} = \sum_{k=1}^{7} P_{20 + 10(k-1) + d}$ (ages `20–89`)
-- $BS_d = (d + 1)\,S_d^{(1)} + (9 - d)\,S_d^{(2)}$
-- $T_d = 100 \cdot BS_d / \sum_{j=0}^{9} BS_j$
-- $M = \frac{1}{2} \sum_{d=0}^{9} |T_d - 10| \in [0, 90]$
+$W/500$ is a ratio estimate, so its standard error comes from Taylor linearisation. When a village or cluster column is given, residuals are summed within clusters first, because people in one village tend to round alike. If weights are given, a weighted index is reported too.
 
-- **Analytical invariance:** Equals **exactly `0.0`** on any linearly declining population (every digit shares weighted mean age `49.0`) and **`90.0`** when all observations share one terminal digit.
-- **Scale note:** Reported on the standard `0–90` half-sum scale (some texts report $2M \in [0, 180]$).
+**Myers' blended index** over ages 10 to 89 (Shryock–Siegel weights) covers all ten digits, on the 0 to 90 scale. It is never exactly zero in a sample. A thousand honest people score about 4, two hundred about 9. The observed value is therefore compared with simulated samples of the same size that have no digit preference.
 
----
+| Alarm | Whipple | Myers |
+| --- | --- | --- |
+| Problem | 125 or more, or under 80, and the 99% interval excludes 100 | 20 or more, and simulated p < 0.01 |
+| Check | 110 or more, or under 90, same evidence | 10 or more, same evidence |
 
-## 2. Survey Weighting Health (`weights.py`)
+## 2. Copied interviews (`hfc.py`)
 
-For strictly positive finite weights $w_1, \dots, w_n$, normalize by $u_i = w_i / \bar{w}$ (implemented via `max(w)` pre-scaling to prevent overflow):
+- **Repeated IDs**, after trimming spaces and ignoring case.
+- **Exact copies**: every answer identical under a different ID. Interviewer, time and weight columns are left out of the comparison.
+- **Near-copies**: at least 85% of answers identical (Kuriakose & Robbins 2016), with at least ten questions that vary.
 
-$$\text{DEFF}_w = \frac{1}{n}\sum_{i=1}^{n} u_i^2 = 1 + \text{CV}_{\text{pop}}^2(w), \qquad n_{\text{eff}} = \frac{n}{\text{DEFF}_w}$$
+Pew Research Center (Simmons et al. 2016) showed that an 85% rule alone also flags honest surveys in which most people answer alike. So agreement is weighed as in record linkage (Fellegi & Sunter 1969): matching on a rare answer is strong evidence, matching on a common one is weak. A pair counts only if
 
-- **Scope caveat:** $\text{DEFF}_w$ measures **unequal-weighting variance inflation only**. When `psu_col` and numeric `outcome_col` are supplied, we separately estimate unbalanced one-way ANOVA $\text{ICC}(1)$ ($\hat{\rho}$) with effective cluster size $m_0 = \frac{1}{k-1}(N - \sum m_j^2 / N)$ and approximate cluster design effect $\text{DEFF}_c \approx 1 + (m_0 - 1)\hat{\rho}_{\text{clip}}$.
-- **Concentration metrics:** Gini coefficient (overflow-safe `max`-scaled), top-1% / top-5% weight mass shares, $\max/\min$, $\max/\text{median}$, and optional stratum-level breakdown.
+$$\binom{n}{2} \cdot 2^{-\text{information in the match}} < 0.01$$
 
----
+Questions that repeat each other's information (age and parent's age) are not counted twice. Each question is credited only with what it adds to the earlier question that predicts it best. This corrects for dependence between pairs of questions, not for more complicated patterns.
 
-## 3. Guardrailed Benford's Law (`benford.py`)
+If a household ID is given, matches inside one household are ignored, since twins and siblings share many answers. In files over 4,000 rows near-copies are searched within each interviewer's work only.
 
-Expected first-digit probabilities for $d \in \{1,\dots,9\}$: $p_d = \log_{10}(1 + 1/d)$.
+## 3. Interviewer patterns (`enumerator.py`)
 
-- **Digit extraction:** Exact `decimal.Decimal` normalization avoids IEEE 754 `log10(1000.0)` rounding errors.
-- **Mandatory suitability gates** (failing columns return `SKIPPED_UNSUITABLE`):
-  1. Positive finite share $\ge 80\%$ (zeros and negatives counted separately).
-  2. $n_{\text{pos}} \ge 100$ (warning below `500`).
-  3. Dynamic range $\log_{10}(\max / \min) \ge 2.0$ (warning below `3.0`).
-  4. At least `20` distinct positive values.
-  5. Top-1 value concentration $\le 25\%$ (blocks fixed stipends/flat fees).
-  6. Name-pattern filter blocking IDs, ages, dates, Likert/ratings, codes, and phone/zip fields.
-- **Conformity:** Nigrini's First-Digit MAD $= \frac{1}{9}\sum_{d=1}^{9} |AP_d - EP_d|$ (`<= 0.006` Close | `<= 0.012` Acceptable | `<= 0.015` Marginally Acceptable | `> 0.015` Non-Conformity). Pearson $\chi^2$ is also reported with an explicit warning that it over-rejects trivial differences when $n > 1{,}000$.
+Interviewers work in different places, so a plain comparison confuses the interviewer with the village. Each interviewer is compared with colleagues **in the same village** if they overlap there, otherwise in the same district, otherwise overall.
 
----
+| Measure | Test | Smallest gap reported |
+| --- | --- | --- |
+| Refusals and "don't know" | Cochran–Mantel–Haenszel | 5 points more |
+| Copied rows | Cochran–Mantel–Haenszel | 5 points more |
+| Same answer throughout | Cochran–Mantel–Haenszel | 10 points more |
+| Interview length | van Elteren (stratified Wilcoxon) | 0.8 SD shorter |
+| Main answer | van Elteren | 0.5 SD either way |
 
-## 4. Missingness & Leak-Free MAR Check (`missingness.py`)
+All tests in a run share a Benjamini–Hochberg false discovery rate of 5%. Interviewers with fewer than 15 interviews are not tested. One flagged interviewer gives "check", two or more give "problem".
 
-- Separately counts `NaN` values and coded missing-value sentinels (`-99`, `-999`, `-9999`, `-88`, `-888`, `999`, `9999`, `"DK"`, `"Don't know"`, `"Refused"`, `"NA"`, `"N/A"`, `"."`, `""`). Note `99` is excluded by default to protect real 99-year-old ages.
-- **MCAR vs. MAR test:** For columns with $5\% \le \text{miss\_rate} \le 95\%$ and at least 20 missing and 20 observed rows, predicts `is_missing` from all *other* columns (excluding the target column itself and `id_col`) using `Pipeline([SimpleImputer, StandardScaler/OneHotEncoder, LogisticRegression])` inside `StratifiedKFold(5)`.
-- **Limitation:** Out-of-fold CV ROC-AUC $\ge 0.65$ indicates evidence against **MCAR** (likely MAR/systematic). No observational test can rule out **MNAR** (missingness caused by the unobserved value itself).
+## 4. Interview length (`hfc.py`)
 
----
+Zero and negative times are always flagged. Positive times are screened on the log scale with a robust z-score (median and MAD); below −3.5 is rushed, above 3.5 is unusually long. Anything under a quarter of the median, or under a minimum you set, is also rushed. A stray value or two in a thousand does not raise an alarm.
 
-## 5. High-Frequency Checks (`hfc.py`)
+## 5. Missing answers (`missingness.py`)
 
-- **Duplicates & clones:** Exact duplicate IDs (`keep=False`) plus $O(n)$ canonicalized row hashing (`pandas.util.hash_pandas_object`) excluding ID, timing, weight, and enumerator columns.
-- **Duration:** Numeric column or `(start_time, end_time)` delta; flags zero/negative durations, speeders (`min_duration_minutes`, `M_i < -3.5`, or `< 25%` of median), and long outliers (`M_i > 3.5`), safely handling `MAD == 0`.
-- **Straightlining:** Rows answering $\ge 3$ battery items with identical responses (`nunique == 1`).
-- **Safe `LogicRule` engine:** Vectorized operator dispatch (`eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `between`, `not_null`, `is_null`) with optional `when` and `compare_col` clauses. Zero `eval()` / `exec()`.
-- **Outliers:** Masks coded sentinels first; applies `log10` transform on strictly positive, wide-range (`max/min >= 100`), right-skewed (`skew > 1.0`) columns before computing Tukey `1.5×IQR` fences and Iglewicz–Hoaglin Modified Z-scores ($M_i = 0.6745(x_i - \tilde{x})/\text{MAD}$).
+- Codes such as −99, 999, "DK" and "Refused" are counted as missing. A positive code such as 999 counts only when it lies well above every other value in its column, so a real income of 999 survives.
+- For each question with 5% to 95% missing, a logistic regression predicts who skipped from all other answers, scored by five-fold cross-validation with all preprocessing inside the folds. An alarm needs an AUC of at least 0.65 and p < 0.01.
 
----
+This can show that skipping is not random. No analysis of the file alone can show whether people skipped because of the missing answer itself.
 
-## 6. Enumerator Anomalies (`enumerator.py`)
+## 6. Sampling weights (`weights.py`)
 
-- Excludes enumerators with $n < 15$ (default) from hypothesis tests while still listing them in the workload summary.
-- Binary quality rates (DK/Refusal, duplicate fingerprint, straightlining): two-sided **Fisher's exact** (if any expected cell `< 5`) or **Pearson $\chi^2$**.
-- Continuous metrics (duration, outcome): two-sided **Mann–Whitney U** + **Hedges' $g$** effect size (`|g| >= 0.35` practicality filter).
-- **Multiple testing:** **Benjamini–Hochberg (BH) FDR** step-up adjustment ($q_{(i)} = \min_{j \ge i} \min(1, \frac{m}{j}p_{(j)})$) across all executed tests.
-- **Area confounding check:** When `strata_col` is provided, globally significant flags are re-tested *within the strata where that enumerator worked* to avoid blaming enumerators for legitimate district differences.
+$$\text{DEFF}_w = \frac{n \sum w_i^2}{(\sum w_i)^2}, \qquad n_{\text{eff}} = \frac{n}{\text{DEFF}_w}$$
 
----
+This is Kish's factor for unequal weights only. It is high by design in surveys that oversample small states. If a cluster column and a main answer are given, the intraclass correlation is estimated by one-way ANOVA.
 
-## 7. Scorecard & Known Limitations
+**Household answers in a file of persons.** Spending is one answer per household, repeated on every member's row. Treating those rows as separate observations makes villages look far more alike than they are. When a household ID is given and the answer never varies inside households, one row per household is used. On the 2024 labour force survey the correlation is 0.330.
 
-- Active check scores are combined using re-normalized weights (`missingness` 16, `duplicates` 14, `logic_rules` 14, `enumerator_anomalies` 12, `age_heaping` 10, `survey_weights` 10, `interview_duration` 10, `straightlining` 6, `benford_digit_test` 4, `numeric_outliers` 4). Skipped/unsuitable checks are excluded from the denominator.
-- **Known limitations:**
-  1. Single-file tabular focus in v0.1 (no multi-table household-roster/member cross-file joins yet).
-  2. First-digit Benford only (second-digit and last-two-digit rounding tests are natural v0.2 additions).
-  3. Enumerator flags cannot detect sophisticated collusion that mimics peer distributions on every metric.
-  4. Observational MAR test cannot detect MNAR.
-  5. Scorecard thresholds are sensible defaults — domain experts should calibrate cutoffs to their specific survey protocol.
+## 7. First digits of amounts (`benford.py`)
 
----
+Benford's Law is tested only on columns where it can hold: at least 100 positive amounts, spread over at least two orders of magnitude (and a standard deviation of at least 0.45 on the log10 scale), at least 20 distinct values, no single value above 25%, and not an age, code, rating or date.
+
+The usual cut-off, a mean absolute deviation (MAD) above 0.015, was designed for thousands of records. With 200 perfectly honest amounts, more than half of all samples exceed it. An alarm therefore also needs the MAD to exceed 99% of simulated Benford samples of the same size. The result is never worse than "check", because honest prices and fixed payments break the law too.
+
+## 8. Same answer throughout, rules, extreme values
+
+- **Same answer throughout**: the share of people giving one answer to every rating question. "Check" when the lower end of its Wilson interval passes 5%, "problem" at 15%.
+- **Rules** you write (`age` between 0 and 115, `age` less than `parent_age`) run through a fixed list of operators. Nothing is passed to `eval`.
+- **Extreme values**: median-based z-scores beyond 3.5, on the log scale for skewed positive amounts, after removing missing-value codes.
+
+## Accuracy
+
+`validation/measure.py` simulates surveys in which the truth is known. The honest ones have interviewers with different speeds, richer and poorer villages, correlated opinions and a few ordinary refusals. Results are in [`validation/results.json`](../validation/results.json) and on the [website](https://surveyaudit.pages.dev/#accuracy).
+
+`validation/cross_check.R` recomputes 17 statistics in base R from the same data. All agree. One of them, the standard error of Whipple's index, is compared with a jackknife, which should be close but not identical (7.711 and 7.727).
+
+## Known limits
+
+1. The accuracy figures come from simulations. They say how the checks behave under stated conditions, not how they will do on your survey.
+2. Nothing here proves misconduct. A flag is a reason to call back.
+3. An interviewer who invents plausible, varied answers will not be found.
+4. Some flagged rows are innocent. When 5% of people gave one answer throughout, about 40% of the rows listed were people who honestly agreed with every item.
+5. Rounding by 5% of people is caught only about half the time in a survey of 1,000.
+6. One file at a time. Household and person files are not linked.
 
 ## References
-1. United Nations (1955). *Manuals on Methods of Estimating Population, Manual II: Methods of Appraisal of Quality of Basic Data for Population Estimates.*
-2. Shryock, H. S., & Siegel, J. S. (1976). *The Methods and Materials of Demography.* Academic Press.
-3. Kish, L. (1965). *Survey Sampling.* Wiley.
-4. Nigrini, M. J. (2012). *Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection.* Wiley.
-5. Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate. *JRSS-B*, 57(1), 289–300.
-6. Iglewicz, B., & Hoaglin, D. C. (1993). *How to Detect and Handle Outliers.* ASQC.
-7. Donner, A., & Klar, N. (2000). *Design and Analysis of Cluster Randomization Trials.* Arnold.
+
+- Benjamini, Y. & Hochberg, Y. (1995). Controlling the false discovery rate. *JRSS B* 57.
+- Fellegi, I. & Sunter, A. (1969). A theory for record linkage. *JASA* 64.
+- Kish, L. (1965). *Survey Sampling*. Wiley.
+- Kuriakose, N. & Robbins, M. (2016). Don't get duped: fraud through duplication in public opinion surveys. *Statistical Journal of the IAOS* 32.
+- Mantel, N. & Haenszel, W. (1959). Statistical aspects of the analysis of data from retrospective studies of disease. *JNCI* 22.
+- Nigrini, M. (2012). *Benford's Law*. Wiley.
+- Shryock, H. & Siegel, J. (1976). *The Methods and Materials of Demography*. Academic Press.
+- Simmons, K., Mercer, A., Schwarzer, S. & Kennedy, C. (2016). [Evaluating a new proposal for detecting data falsification in surveys](https://www.pewresearch.org/methods/2016/02/23/evaluating-a-new-proposal-for-detecting-data-falsification-in-surveys-2). Pew Research Center.
+- van Elteren, P. (1960). On the combination of independent two-sample tests of Wilcoxon. *Bulletin of the ISI* 37.

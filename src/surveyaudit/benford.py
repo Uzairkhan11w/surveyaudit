@@ -6,8 +6,12 @@ Statistical design principles:
        with explicit suitability checks and return SKIPPED_UNSUITABLE if it fails.
     2. Extract the first significant digit using exact Decimal normalization so
        powers of 10 (e.g., 1000.0) never hit IEEE 754 log10 rounding bugs.
-    3. Prioritize Nigrini's sample-size-stable MAD thresholds alongside chi-square,
-       and warn explicitly that chi-square over-rejects trivial differences when n > 1000.
+    3. Report Nigrini's MAD for size of deviation, but never on its own. MAD is NOT
+       sample-size-stable: a perfect Benford sample of n = 100 averages MAD = 0.023,
+       above the 0.015 "non-conformity" cutoff. Every MAD is therefore compared with
+       what pure chance produces at the same n.
+    4. A Benford deviation can ask for a review (WARNING) but never fails a survey.
+       Honest data break the law too: household spending in India's PLFS 2024 does.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from __future__ import annotations
 import math
 import re
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -22,6 +27,7 @@ import pandas as pd
 from scipy.stats import chisquare
 
 from surveyaudit.results import CheckResult
+from surveyaudit.stats_utils import count_of
 
 # Expected Benford probabilities for leading digits 1..9: log10(1 + 1/d)
 BENFORD_PROBS: np.ndarray = np.array([math.log10(1.0 + 1.0 / d) for d in range(1, 10)], dtype=float)
@@ -69,6 +75,20 @@ def nigrini_conformity(mad: float) -> str:
     return "Non-Conformity"
 
 
+@lru_cache(maxsize=64)
+def _null_mads(n: int, n_sims: int = 4000) -> np.ndarray:
+    """MAD values that sampling noise alone produces for n perfectly Benford amounts."""
+    draws = np.random.default_rng(20240601).multinomial(n, BENFORD_PROBS, size=n_sims)
+    return np.sort(np.mean(np.abs(draws / n - BENFORD_PROBS), axis=1))
+
+
+def mad_pvalue(mad: float, n: int) -> tuple[float, float]:
+    """Return (Monte Carlo p-value, MAD expected from chance alone) at sample size n."""
+    null = _null_mads(int(n))
+    exceed = null.size - int(np.searchsorted(null, mad, side="left"))
+    return (exceed + 1) / (null.size + 1), float(null.mean())
+
+
 def benford_suitability(
     series: pd.Series,
     col_name: str,
@@ -76,6 +96,7 @@ def benford_suitability(
     min_log10_span: float = 2.0,
     min_distinct: int = 20,
     max_top_value_share: float = 0.25,
+    min_log10_sd: float = 0.45,
 ) -> dict[str, Any]:
     """Check whether a column meets statistical preconditions for Benford's Law."""
     raw = pd.to_numeric(series, errors="coerce")
@@ -105,6 +126,7 @@ def benford_suitability(
             "n_negative": negative_count,
             "n_positive": 0,
             "log10_span": None,
+            "log10_sd": None,
             "n_distinct": 0,
             "top_value_share": None,
         }
@@ -116,6 +138,10 @@ def benford_suitability(
     log10_span = float(math.log10(max_val) - math.log10(min_val)) if max_val > min_val else 0.0
     n_distinct = int(pos.nunique())
     top_share = float(pos.value_counts().iloc[0] / n_pos)
+    # Robust spread of the bulk of the data. For lognormal amounts the leading-digit
+    # distortion is about 2*exp(-2*pi^2*sd^2): 34% at sd = 0.3, but only 4% at sd = 0.45.
+    q25, q75 = np.percentile(np.log10(pos_vals), [25, 75])
+    log10_sd = float((q75 - q25) / 1.349)
 
     if _UNSUITABLE_NAME_PATTERN.search(col_name):
         reasons.append(
@@ -138,7 +164,7 @@ def benford_suitability(
         reasons.append(f"Too few positive observations (n={n_pos} < {min_n}).")
     elif n_pos < 500:
         warnings.append(
-            f"Moderate sample size (n={n_pos} < 500); MAD estimates carry extra sampling noise."
+            f"Moderate sample size (n={n_pos} < 500); only large departures can be detected."
         )
 
     if log10_span < min_log10_span:
@@ -149,6 +175,13 @@ def benford_suitability(
     elif log10_span < 3.0:
         warnings.append(
             f"Range spans {log10_span:.2f} orders of magnitude (3.0+ is ideal for Benford's Law)."
+        )
+
+    too_narrow = log10_span >= min_log10_span and log10_sd < min_log10_sd
+    if too_narrow:
+        reasons.append(
+            f"Most values sit within a narrow range (log10 spread {log10_sd:.2f}, needs "
+            f"{min_log10_sd:.2f}). Honest amounts this concentrated break Benford's Law too."
         )
 
     if n_distinct < min_distinct:
@@ -181,6 +214,7 @@ def benford_suitability(
         "n_negative": negative_count,
         "n_positive": n_pos,
         "log10_span": round(log10_span, 2),
+        "log10_sd": round(log10_sd, 2),
         "n_distinct": n_distinct,
         "top_value_share": round(top_share, 4),
     }
@@ -193,12 +227,11 @@ def benford_test(series: pd.Series) -> dict[str, Any]:
     pos = pos[np.isfinite(pos.to_numpy(dtype=float)) & (pos > 0)]
 
     counts = np.zeros(9, dtype=int)
-    extracted_digits: list[tuple[Any, int]] = []
-    for idx, val in pos.items():
+    # Repeated amounts share a digit, so extract once per distinct value.
+    for val, cnt in pos.astype(float).value_counts().items():
         d = first_significant_digit(float(val))
         if d is not None:
-            counts[d - 1] += 1
-            extracted_digits.append((idx, d))
+            counts[d - 1] += int(cnt)
 
     n = int(counts.sum())
     if n == 0:
@@ -208,6 +241,7 @@ def benford_test(series: pd.Series) -> dict[str, Any]:
     exp_counts = n * BENFORD_PROBS
     mad = float(np.mean(np.abs(obs_prop - BENFORD_PROBS)))
     label = nigrini_conformity(mad)
+    mad_p, mad_chance = mad_pvalue(mad, n)
 
     chi2_stat, chi2_p = chisquare(f_obs=counts, f_exp=exp_counts)
     se = np.sqrt(BENFORD_PROBS * (1.0 - BENFORD_PROBS) / n)
@@ -232,12 +266,13 @@ def benford_test(series: pd.Series) -> dict[str, Any]:
     return {
         "n_tested": n,
         "mad": round(mad, 5),
+        "mad_expected_by_chance": round(mad_chance, 5),
+        "mad_pvalue": round(mad_p, 5),
         "nigrini_rating": label,
         "chi2_stat": round(float(chi2_stat), 3),
         "chi2_pvalue": float(chi2_p),
         "most_overrepresented_digit": worst_digit,
         "digit_profile": digit_rows,
-        "extracted_digits": extracted_digits,
     }
 
 
@@ -255,7 +290,7 @@ def audit_benford(
             category="Fabrication & Digit Checks",
             status="SKIPPED",
             score=None,
-            summary="No numeric magnitude columns were specified for Benford's Law testing.",
+            summary="No money amounts were chosen.",
         )
 
     col_summary_rows: list[dict[str, Any]] = []
@@ -264,8 +299,8 @@ def audit_benford(
         "Benford's Law is an aggregate screening signal — NOT proof of fraud. "
         "Legitimate price thresholds, tax brackets, or subsidies can shift leading digits."
     ]
-    flagged_indices: list[Any] = []
     tested_mads: list[float] = []
+    excess_mads: list[float] = []
     tested_statuses: list[str] = []
     skipped_cols = 0
 
@@ -318,27 +353,29 @@ def audit_benford(
         res = benford_test(df[col])
         mad = res["mad"]
         tested_mads.append(mad)
+        excess_mads.append(max(0.0, mad - res["mad_expected_by_chance"]))
         if res["n_tested"] > 1000:
             notes.append(
                 f"[{col}] Large sample (n={res['n_tested']}): chi-square over-rejects minor "
                 "deviations — prioritize Nigrini's MAD."
             )
 
-        if mad > 0.015:
-            col_status = "FAIL"
-            # Note: flag only aggregate summary; optionally collect top overrepresented digit rows
-            worst_d = res["most_overrepresented_digit"]
-            flagged_indices.extend(
-                [idx for idx, d in res["extracted_digits"] if d == worst_d][:200]
-            )
-            notes.append(
-                f"[{col}] Non-conformity (MAD={mad:.4f}): leading digit {worst_d} is the most "
-                "over-represented. Up to 200 matching rows flagged for aggregate review."
-            )
-        elif mad > 0.012:
+        # A flag needs both size (Nigrini's cutoff) and evidence (beyond chance at this n).
+        beyond_chance = res["mad_pvalue"] < 0.01
+        if mad > 0.015 and beyond_chance:
             col_status = "WARNING"
+            notes.append(
+                f"[{col}] Departs from Benford's Law (MAD={mad:.4f}; chance alone gives about "
+                f"{res['mad_expected_by_chance']:.4f} at this n). Leading digit "
+                f"{res['most_overrepresented_digit']} is the most over-represented."
+            )
         else:
             col_status = "PASS"
+            if mad > 0.015:
+                notes.append(
+                    f"[{col}] MAD={mad:.4f} is above Nigrini's 0.015 cutoff, but that is within "
+                    f"what chance produces at n={res['n_tested']}, so it is not flagged."
+                )
 
         tested_statuses.append(col_status)
         tables[f"benford_{col}"] = res["digit_profile"]
@@ -347,6 +384,8 @@ def audit_benford(
                 "column": col,
                 "status": col_status,
                 "mad": mad,
+                "mad_expected_by_chance": res["mad_expected_by_chance"],
+                "mad_pvalue": res["mad_pvalue"],
                 "nigrini_rating": res["nigrini_rating"],
                 "chi2_pvalue": round(res["chi2_pvalue"], 5),
                 "n_positive": res["n_tested"],
@@ -364,31 +403,34 @@ def audit_benford(
             status="SKIPPED_UNSUITABLE",
             score=None,
             summary=(
-                f"Skipped Benford's Law on all {len(benford_cols)} requested column(s) "
-                "because they failed suitability guardrails."
+                f"Benford's Law does not apply to {count_of(len(benford_cols), 'column')} "
+                "chosen, so nothing was tested."
             ),
             metrics={"n_requested": len(benford_cols), "n_tested": 0, "n_skipped": skipped_cols},
             tables=tables,
             notes=notes,
         )
 
-    if "FAIL" in tested_statuses:
-        overall_status = "FAIL"
-    elif "WARNING" in tested_statuses:
+    if "WARNING" in tested_statuses:
         overall_status = "WARNING"
     else:
         overall_status = "PASS"
 
-    # Score maps MAD cleanly: 0.000->100, 0.006->92, 0.012->80, 0.015->65, 0.030+->0
-    col_scores = [max(0.0, 100.0 - max(0.0, m - 0.004) * 3500.0) for m in tested_mads]
+    # Score only the part of MAD that chance does not explain: 0 -> 100, 0.030+ -> 0
+    col_scores = [max(0.0, 100.0 - m * 3300.0) for m in excess_mads]
     overall_score = round(float(np.mean(col_scores)), 2)
 
-    n_fail = sum(1 for s in tested_statuses if s == "FAIL")
-    summary = (
-        f"Tested {len(tested_statuses)} suitable column(s) ({skipped_cols} skipped): "
-        f"{n_fail} showed Benford non-conformity (MAD > 0.015); "
-        f"mean MAD = {float(np.mean(tested_mads)):.4f}."
-    )
+    n_fail = sum(1 for s in tested_statuses if s == "WARNING")
+    n_tested = len(tested_statuses)
+    if n_fail:
+        summary = (
+            f"First digits in {n_fail} of {count_of(n_tested, 'column')} depart from "
+            "Benford's Law by more than chance explains."
+        )
+    else:
+        summary = f"First digits follow Benford's Law in {count_of(n_tested, 'column')} tested."
+    if skipped_cols:
+        summary += f" {count_of(skipped_cols, 'column')} left out as unsuitable."
 
     return CheckResult(
         name="benford_digit_test",
@@ -404,6 +446,5 @@ def audit_benford(
             "mean_mad": round(float(np.mean(tested_mads)), 5),
         },
         tables=tables,
-        flagged_indices=list(dict.fromkeys(flagged_indices)),
         notes=notes,
     )
